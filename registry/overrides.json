@@ -57,16 +57,6 @@
       ],
       "note": "Hone curated repo set; validator moved from deleted manifold-inc/hone to hone-subnet-org; do not expand all manifold-inc repos"
     },
-    "7": {
-      "replace": false,
-      "targets": [
-        {
-          "kind": "repository",
-          "url": "https://github.com/entrius/allways-ui"
-        }
-      ],
-      "note": "Allways SN7 frontend; project UI identifies SN7 and all-ways.io. Keep the on-chain backend and do not expand the shared entrius owner."
-    },
     "10": {
       "replace": true,
       "targets": [
