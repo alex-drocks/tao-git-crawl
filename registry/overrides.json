@@ -247,6 +247,16 @@
       ],
       "note": "Lium curated repo set; Datura-ai previously hosted Desearch (SN22), so do not expand all Datura-ai repos"
     },
+    "58": {
+      "replace": false,
+      "targets": [
+        {
+          "kind": "repository",
+          "url": "https://github.com/robotensor/vector-validator"
+        }
+      ],
+      "note": "Attune Vector signed-weights validator; retain the on-chain Attune subnet repository"
+    },
     "61": {
       "replace": true,
       "targets": [
