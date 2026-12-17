@@ -42,7 +42,7 @@ def test_json_provider_skips_root_network_netuid_zero(tmp_path):
         "subnets": [
             {"netuid": 0, "subnet_identity": {"subnet_name": "Root", "github_repo": "opentensor/subtensor"}},
             {"netuid": 1, "subnet_identity": {"subnet_name": "Regular", "github_repo": "opentensor/subtensor"}},
-            {"netuid": 129, "subnet_identity": {"subnet_name": "Past slots", "github_repo": "opentensor/subtensor"}},
+            {"netuid": 65536, "subnet_identity": {"subnet_name": "Past u16", "github_repo": "opentensor/subtensor"}},
         ]
     }
     path = tmp_path / "subnets.json"
@@ -52,7 +52,7 @@ def test_json_provider_skips_root_network_netuid_zero(tmp_path):
 
     assert [(record.netuid, record.subnet_name) for record in records] == [(1, "Regular")]
     assert list(JsonSubnetIdentityProvider(path).fetch(netuids=[0])) == []
-    assert list(JsonSubnetIdentityProvider(path).fetch(netuids=[129])) == []
+    assert list(JsonSubnetIdentityProvider(path).fetch(netuids=[65536])) == []
 
 
 @pytest.mark.parametrize("netuid", [True, False, 1.5, "1.5", ""])
@@ -123,7 +123,7 @@ def test_substrate_provider_skips_requested_root_network_netuid_zero():
     substrate = FakeSubstrate()
     provider = SubstrateSubnetIdentityProvider(endpoint="wss://example.invalid", substrate=substrate)
 
-    records = list(provider.fetch(netuids=[0, 1, 129]))
+    records = list(provider.fetch(netuids=[0, 1, 65536]))
 
     assert [(record.netuid, record.github_repo) for record in records] == [(1, "opentensor/subtensor")]
     assert substrate.calls == [
@@ -140,17 +140,17 @@ def test_substrate_provider_skips_root_network_from_discovered_netuids():
                     (ScaleValue(0), ScaleValue(True)),
                     (ScaleValue(1), ScaleValue(True)),
                     (ScaleValue(2), ScaleValue(True)),
-                    (ScaleValue(129), ScaleValue(True)),
+                    (ScaleValue(65536), ScaleValue(True)),
                 ]
             if storage_function == "SubnetIdentitiesV3":
                 return [
                     (ScaleValue(netuid), ScaleValue({"github_repo": f"owner/repo-{netuid}".encode()}))
-                    for netuid in (0, 1, 2, 129)
+                    for netuid in (0, 1, 2, 65536)
                 ]
             if storage_function == "NetworkRegisteredAt":
                 return [
                     (ScaleValue(netuid), ScaleValue(1000 + netuid))
-                    for netuid in (0, 1, 2, 129)
+                    for netuid in (0, 1, 2, 65536)
                 ]
             raise AssertionError(f"unexpected query_map {module}.{storage_function}")
 
@@ -176,7 +176,7 @@ def test_substrate_provider_fetches_populated_identity_map_without_per_netuid_qu
                 (ScaleValue(2), ScaleValue({"github_repo": b"owner/repo-2"})),
                 (ScaleValue(0), ScaleValue({"github_repo": b"root/repo"})),
                 (ScaleValue(1), ScaleValue({"github_repo": b"owner/repo-1"})),
-                (ScaleValue(129), ScaleValue({"github_repo": b"past/repo"})),
+                (ScaleValue(65536), ScaleValue({"github_repo": b"past/repo"})),
             ]
 
         def query(self, *args, **kwargs):
@@ -283,3 +283,40 @@ def test_substrate_provider_rejects_requested_subnet_without_registration_epoch(
 
     with pytest.raises(RuntimeError, match="active subnet 1"):
         list(provider.fetch(netuids=[1]))
+
+
+def test_substrate_provider_keeps_active_subnets_past_netuid_128():
+    active = [1, 128, 129, 139]
+
+    class FakeSubstrate:
+        def get_chain_head(self):
+            return "0xhead"
+
+        def query_map(self, module, storage_function, block_hash=None):
+            if storage_function == "NetworksAdded":
+                return [(ScaleValue(netuid), ScaleValue(True)) for netuid in [0, *active]]
+            if storage_function == "SubnetIdentitiesV3":
+                return [(ScaleValue(139), ScaleValue({"github_repo": b"owner/repo-139"}))]
+            if storage_function == "NetworkRegisteredAt":
+                return [(ScaleValue(netuid), ScaleValue(9_000 + netuid)) for netuid in active]
+            raise AssertionError(f"unexpected query_map {module}.{storage_function}")
+
+    provider = SubstrateSubnetIdentityProvider(endpoint="wss://example.invalid", substrate=FakeSubstrate())
+
+    records = list(provider.fetch_active())
+
+    assert [(record.netuid, record.registered_at, record.github_repo) for record in records] == [
+        (1, 9_001, ""),
+        (128, 9_128, ""),
+        (129, 9_129, ""),
+        (139, 9_139, "owner/repo-139"),
+    ]
+
+
+def test_json_provider_keeps_netuids_past_128(tmp_path):
+    path = tmp_path / "subnets.json"
+    path.write_text(json.dumps({"subnets": [{"netuid": 129}, {"netuid": 139}]}), encoding="utf-8")
+
+    records = list(JsonSubnetIdentityProvider(path).fetch())
+
+    assert [record.netuid for record in records] == [129, 139]

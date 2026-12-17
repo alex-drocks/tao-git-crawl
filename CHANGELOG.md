@@ -10,6 +10,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Use this section for changes that have merged but have not been released yet.
 Move entries into a dated version section when cutting the next tag.
 
+### Fixed
+
+- Crawl every active subnet instead of only netuids `1` through `128`. Finney now has subnets past SN128, and the old
+  cap left SN129 and above out of `/api/scores` and `/health`. The only remaining upper bound is the chain's `u16`
+  netuid limit, which also applies to `--netuid`.
+
 ## [2.4.1] - 2026-10-09
 
 ### Fixed
