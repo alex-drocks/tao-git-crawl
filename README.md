@@ -9,8 +9,8 @@ It is self-hosted. You provide the chain endpoint or JSON export, GitHub token, 
 - Reads `SubtensorModule.SubnetIdentitiesV3(netuid)` and the authoritative
   `SubtensorModule.NetworkRegisteredAt(netuid)` lifecycle block from a live chain endpoint, or reads equivalent fields
   from JSON.
-- Restricts subnet resolution to regular subnet slots `1` through `128`, excluding netuid `0`, the Bittensor root
-  network.
+- Resolves every active subnet in `SubtensorModule.NetworksAdded` at the snapshot head, excluding netuid `0`, the
+  Bittensor root network. There is no fixed subnet-count cap.
 - Extracts GitHub repository URLs, owner roots, and bare `owner/repo` values from subnet identity text.
 - Treats `github_repo` as the primary GitHub metadata field and scans `subnet_url`, `description`, `additional`, and
   `subnet_contact` only as fallback fields when `github_repo` contains no valid GitHub repository or owner URL. Links in
@@ -427,8 +427,8 @@ top-level `registered_at` block from `NetworkRegisteredAt`; crawling fails close
 JSON inputs are not assumed to be a full active-network snapshot, so omitted netuids are not archived as deregistered.
 
 The default Finney endpoint is `wss://entrypoint-finney.opentensor.ai:443`. Use `--endpoint` for a self-hosted or archive node.
-Live and JSON resolution only consider regular subnet slots, netuids `1` through `128`. Netuid `0` is the root network,
-not a regular subnet.
+Live resolution covers every active subnet in `NetworksAdded`; JSON resolution keeps every listed netuid from `1` up to
+the chain's `u16` limit. Netuid `0` is the root network, not a regular subnet.
 
 Resolver outputs:
 

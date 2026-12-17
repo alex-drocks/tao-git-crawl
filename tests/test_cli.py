@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from git_crawl.metrics import CommitChangesFiltrationLevel
 
-from tao_git_crawl.cli import EXIT_SUBNET_FAILURES, main
+from tao_git_crawl.cli import EXIT_SUBNET_FAILURES, _regular_subnet_netuid, main
 from tao_git_crawl.registry import Registry
 
 
@@ -160,9 +160,9 @@ def test_resolve_cli_rejects_root_network_netuid_zero():
     assert exc_info.value.code == 2
 
 
-def test_resolve_cli_rejects_netuid_past_regular_subnet_slots():
+def test_resolve_cli_rejects_netuid_past_u16_range():
     with pytest.raises(SystemExit) as exc_info:
-        main(["resolve", "--netuid", "129"])
+        main(["resolve", "--netuid", "65536"])
 
     assert exc_info.value.code == 2
 
@@ -459,3 +459,7 @@ def test_crawl_cli_rejects_removed_format_option():
         main(["crawl", "--format", "csv"])
 
     assert exc_info.value.code == 2
+
+
+def test_resolve_cli_accepts_netuid_past_128():
+    assert _regular_subnet_netuid("139") == 139

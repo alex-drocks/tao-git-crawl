@@ -6,8 +6,8 @@
 SubtensorModule.SubnetIdentitiesV3(netuid) -> Option<SubnetIdentityV3>
 ```
 
-Regular subnet slots are netuids `1` through `128`. Netuid `0` is the Bittensor root network and is excluded from
-resolver/crawler input.
+Regular subnets are the active netuids in `NetworksAdded`, from `1` up to the chain's `u16` limit; Finney passed 128
+active subnets in December 2026. Netuid `0` is the Bittensor root network and is excluded from resolver/crawler input.
 
 GitHub discovery uses these `SubnetIdentityV3` fields:
 

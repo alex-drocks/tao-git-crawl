@@ -18,7 +18,10 @@ DEFAULT_NETWORK = "finney"
 DEFAULT_ENDPOINT = DEFAULT_NETWORK_ENDPOINTS[DEFAULT_NETWORK]
 ROOT_NETUID = 0
 MIN_REGULAR_SUBNET_NETUID = 1
-MAX_REGULAR_SUBNET_NETUID = 128
+# Subtensor's NetUid is a u16. The active population comes from NetworksAdded at the
+# snapshot head, so this bound only rejects values the chain cannot encode; it is not a
+# subnet-count limit (Finney passed 128 active subnets in December 2026).
+MAX_REGULAR_SUBNET_NETUID = 65_535
 
 
 class SubnetIdentityProvider(Protocol):
