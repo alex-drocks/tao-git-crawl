@@ -1302,6 +1302,7 @@ def test_summary_activity_matches_detail_and_list_endpoints_when_jsonl_rows_exis
             "lines_deleted": 1,
         }
     ]
+    assert summary_payload["credited_repositories"] == list_summary["credited_repositories"] == ["owner/code"]
     assert list_summary["top_repositories"] == summary_payload["top_repositories"]
     assert list_summary["top_paths"] == summary_payload["top_paths"]
     assert "source_like_totals" not in summary_payload
@@ -1560,3 +1561,21 @@ def test_handler_logs_one_line_when_client_disconnects(tmp_path, capsys):
     assert capsys.readouterr().err.strip().endswith(
         '"GET /api/subnets HTTP/1.1" client disconnected before the response was sent'
     )
+
+def test_credited_repository_inventory_is_not_limited_to_top_ten(tmp_path):
+    crawl = tmp_path / "subnets" / "64" / "crawl"
+    crawl.mkdir(parents=True)
+    (crawl / "summary.json").write_text(json.dumps({"status": "success"}), encoding="utf-8")
+    names = [f"owner/repo-{n:02}" for n in range(12)]
+    _write_jsonl(crawl / "commits.jsonl", [
+        {"repo": name, "sha": "abc", "authored_at": "2026-01-01T00:00:00Z"}
+        for name in names + ["owner/generated-only"]
+    ])
+    _write_jsonl(crawl / "file_changes.jsonl", [
+        {"repo": name, "sha": "abc", "path": "src/code.py", "path_class": "source", "additions": 1}
+        for name in names
+    ] + [{"repo": "owner/generated-only", "sha": "abc", "path": "bun.lock", "path_class": "lockfile",
+           "is_generated_like": True, "additions": 100}])
+    summary = get_subnet_dataset(tmp_path, 64, "summary")
+    assert summary["credited_repositories"] == names
+    assert [row["repo"] for row in summary["top_repositories"]] == names[:10]

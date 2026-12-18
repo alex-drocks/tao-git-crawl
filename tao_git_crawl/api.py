@@ -835,6 +835,7 @@ def _summary_with_score(
         "averages": dict(_mapping(canonical_activity.get("averages"))) if isinstance(canonical_activity, dict) else {},
         "skipped": dict(_mapping(canonical_activity.get("skipped"))) if isinstance(canonical_activity, dict) else {},
         "top_repositories": top_activity["top_repositories"],
+        "credited_repositories": [row["repo"] for row in top_activity["credited_repositories"]],
         "top_paths": top_activity["top_paths"],
         "score": score,
     }
@@ -854,7 +855,7 @@ def _top_activity_payload(crawl_dir: Path | None) -> dict[str, list[dict[str, ob
     top_from_rows = _top_activity_from_jsonl(crawl_dir)
     if top_from_rows is not None:
         return top_from_rows
-    return {"top_repositories": [], "top_paths": []}
+    return {"top_repositories": [], "credited_repositories": [], "top_paths": []}
 
 
 def _activity_from_summary(summary: object, crawl_dir: Path | None = None) -> dict[str, object] | None:
@@ -1445,12 +1446,14 @@ def _top_activity_from_jsonl(crawl_dir: Path | None) -> dict[str, list[dict[str,
         payload["lines_added"] = _number(payload.get("lines_added")) + _number(stats.get("lines_added"))
         payload["lines_deleted"] = _number(payload.get("lines_deleted")) + _number(stats.get("lines_deleted"))
 
+    repositories = sorted(
+        repo_stats.values(),
+        key=lambda row: (_number(row.get("commits")), _number(row.get("lines_added"))),
+        reverse=True,
+    )
     return {
-        "top_repositories": sorted(
-            repo_stats.values(),
-            key=lambda row: (_number(row.get("commits")), _number(row.get("lines_added"))),
-            reverse=True,
-        )[:10],
+        "top_repositories": repositories[:10],
+        "credited_repositories": repositories,
         "top_paths": sorted(
             path_stats.values(),
             key=lambda row: (_number(row.get("lines_added")), _number(row.get("file_changes"))),
