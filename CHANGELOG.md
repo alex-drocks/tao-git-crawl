@@ -10,6 +10,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Use this section for changes that have merged but have not been released yet.
 Move entries into a dated version section when cutting the next tag.
 
+## [2.5.0] - 2026-12-18
+
+### Added
+
+- Subnet API summaries expose `credited_repositories` for repository links beyond the existing top ten. Score
+  calculation, source filters, and the top-ten preview are unchanged.
+- Update verified repository scope for several subnets, including SN17, SN49, SN92, SN94, SN112, and SN127.
+
 ### Fixed
 
 - Crawl every active subnet instead of only netuids `1` through `128`. Finney now has subnets past SN128, and the old
@@ -301,7 +309,8 @@ Move entries into a dated version section when cutting the next tag.
 
 - Keep local runtime state directories out of git and Docker build contexts.
 
-[Unreleased]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.5.0...HEAD
+[2.5.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.2.0...v2.3.0
