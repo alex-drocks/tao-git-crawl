@@ -440,6 +440,16 @@
       ],
       "note": "Cortex (formerly Base Intelligence) curated repo set; main repo moved from BaseIntelligence/base to CortexLM/cortex"
     },
+    "110": {
+      "replace": false,
+      "targets": [
+        {
+          "kind": "repository",
+          "url": "https://github.com/greencompute110/greencompute-api"
+        }
+      ],
+      "note": "Green Compute SN110 core validator and gateway, explicitly linked in the current project's official subnet documentation; do not expand the owner."
+    },
     "111": {
       "replace": false,
       "targets": [
