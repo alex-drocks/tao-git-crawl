@@ -342,6 +342,15 @@ def _read_marker(output: Path) -> _Marker:
             return _Marker.UNREADABLE
 
 
+def _stopped_without_ranking(output: Path) -> bool:
+    """Tell a crawl that stopped before publishing a first or replacement ranking from an unused directory."""
+    try:
+        return (output / "crawl-report.json").exists() and not (output / "subnet-scores.json").exists()
+    except OSError as exc:
+        logger.warning("Could not check for an interrupted crawl: %s", exc)
+        return True
+
+
 def _run_crawl_with_identity_guard(
     log_dir: Path,
     baseline: IdentityFingerprint | None,
@@ -531,10 +540,11 @@ def main() -> int:  # noqa: D401
         _fetch_live_identity_fingerprint_safely() if identity_check_interval > 0 and run_on_start else None
     )
 
-    # A previous process may have left its ranking hidden.
-    interrupted = identity_check_interval > 0 and _read_marker(
-        Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
-    ).needs_recovery
+    # A previous process may have left its ranking hidden or missing.
+    output = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
+    interrupted = identity_check_interval > 0 and (
+        _read_marker(output).needs_recovery or _stopped_without_ranking(output)
+    )
     owed_crawl = _OwedCrawl() if interrupted else None
     if run_on_start:
         if identity_check_interval > 0:

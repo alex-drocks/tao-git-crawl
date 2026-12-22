@@ -1120,6 +1120,34 @@ def test_restart_without_an_immediate_run_still_restores_an_interrupted_publicat
     assert_snapshot(run.output, run.lines)
 
 
+@pytest.mark.parametrize("replaced", [True, False])
+def test_restart_without_an_immediate_run_finishes_a_stopped_crawl(run, monkeypatch, tmp_path, replaced):
+    # The scheduler was stopped during its first crawl, or after a crawl retired an outdated ranking.
+    rows = ROWS
+    if replaced:
+        assert run.invoke() == 0
+        rows = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+
+    def stop(n):
+        raise KeyboardInterrupt
+
+    run.watch = stop
+    with pytest.raises(KeyboardInterrupt):
+        run.invoke(rows=rows)
+    get(run.output, "/api/scores", 503)
+    assert not (run.output / "identity-reconciliation.json").exists()
+    crawls = schedule(run, monkeypatch, tmp_path, lambda now: True, 20 * HOUR, run_on_start=False, rows=rows)
+    assert [(crawl[0], *crawl[2:]) for crawl in crawls] == [(900, 0, 200)]
+
+
+@pytest.mark.parametrize("unused", [True, False])
+def test_restart_without_an_immediate_run_keeps_the_normal_interval(run, monkeypatch, tmp_path, unused):
+    if not unused:
+        assert run.invoke() == 0
+    crawls = schedule(run, monkeypatch, tmp_path, lambda now: True, 30 * HOUR, run_on_start=False)
+    assert [crawl[0] for crawl in crawls] == [24 * HOUR]
+
+
 @pytest.mark.parametrize("down_until", [0, 3 * HOUR])
 def test_restart_without_an_immediate_run_notices_a_changed_registration(run, monkeypatch, tmp_path, down_until):
     # The registration changed while the scheduler was stopped, so both polls already see the new one.

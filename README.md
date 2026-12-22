@@ -136,9 +136,11 @@ prevent verification, the scheduler keeps the files and retries the comparison o
 
 After a failed crawl, the scheduler tries again at the next successful identity poll if the chain was unreachable
 afterwards, if registration reconciliation or publication was interrupted, or if the crawl process was killed, for
-example when the machine ran out of memory. Interruptions of reconciliation or publication are also found at startup,
-even with `TAO_CRAWL_RUN_ON_START=false`, and the first poll then compares live registrations with the published
-ranking. A chain endpoint that stops answering for 30 seconds counts as unreachable.
+example when the machine ran out of memory. A chain endpoint that stops answering for 30 seconds counts as unreachable.
+
+A restart with `TAO_CRAWL_RUN_ON_START=false` also crawls at the first successful poll if the previous process left an
+interrupted reconciliation or publication, or stopped without leaving a ranking. Otherwise that poll compares live
+registrations with the published ranking.
 
 If the scheduler cannot read the sentinel, it preserves any existing transaction and can still create a missing guard.
 If it cannot hide a ranking whose registration changed, for example because the disk is full, it logs an error and
