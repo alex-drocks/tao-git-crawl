@@ -1126,3 +1126,29 @@ def test_scheduler_restores_an_interrupted_publication_soon_after_an_outage(
     assert crawls[1][0] == (3 * HOUR + 1 if long_outage else 901)
     assert "Retaining the verified snapshot" not in caplog.text
     assert_snapshot(run.output, run.lines)
+
+
+@pytest.mark.parametrize("read_error", [True, False])
+def test_new_registration_hides_the_old_ranking_before_the_crawl(run, monkeypatch, tmp_path, read_error):
+    assert run.invoke() == 0
+    assert_snapshot(run.output, run.lines)
+    replacement = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+    current = scheduler._identity_fingerprint(list(map_rows(run, replacement)))
+    read_text, crawling = Path.read_text, []
+
+    def flaky(self, *args, **kwargs):
+        # No marker exists yet. A failed read must not pass for one that already hides the ranking.
+        if read_error and not crawling and self == run.output / "identity-reconciliation.json":
+            raise OSError("transient lookup failure")
+        return read_text(self, *args, **kwargs)
+
+    def crawl(log_dir):
+        crawling.append(1)
+        get(run.output, "/api/scores", 503)
+        return run.invoke("--verify-identities", rows=replacement)
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (0, current, False)
+    assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"

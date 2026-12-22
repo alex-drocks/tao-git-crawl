@@ -390,7 +390,8 @@ def _write_identity_guard_failure(reason: str) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     sentinel = output_dir / IDENTITY_RECONCILIATION_FILENAME
     # Keep the transaction marker for restart recovery after an interrupted swap.
-    if _publication_interrupted(output_dir):
+    # Without a marker, always write one: the ranking must be hidden from here on.
+    if sentinel.exists() and _publication_interrupted(output_dir):
         return
     temporary = sentinel.with_name(f".{sentinel.name}.tmp")
     temporary.write_text(
