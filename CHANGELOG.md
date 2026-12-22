@@ -10,6 +10,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Use this section for changes that have merged but have not been released yet.
 Move entries into a dated version section when cutting the next tag.
 
+## [2.6.1] - 2026-12-22
+
 ### Fixed
 
 - Crawl again soon after a chain outage ends instead of waiting for the next normal interval, which left the ranking
@@ -26,6 +28,8 @@ Move entries into a dated version section when cutting the next tag.
   crawl output then goes to the scheduler's own output.
 - Notice a registration that changed while the scheduler was stopped, with `TAO_CRAWL_RUN_ON_START=false`. The old
   ranking stayed visible until the next scheduled crawl.
+- Crawl soon after a restart with `TAO_CRAWL_RUN_ON_START=false` if the previous crawl stopped without leaving a
+  ranking. Scores stayed at `503` until the next scheduled crawl.
 - Wait out a brief chain outage at the start of a scheduled crawl, as already done before publication.
 
 ## [2.6.0] - 2026-12-22
@@ -356,7 +360,8 @@ Move entries into a dated version section when cutting the next tag.
 
 - Keep local runtime state directories out of git and Docker build contexts.
 
-[Unreleased]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.6.0...HEAD
+[Unreleased]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.6.1...HEAD
+[2.6.1]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.4.0...v2.4.1
