@@ -12,9 +12,9 @@ Move entries into a dated version section when cutting the next tag.
 
 ### Fixed
 
-- Publish rankings and activity together after a complete crawl. Keep progress separate and retain a verified
-  snapshot during refreshes and failures while its population and identities still match.
-- Reject ambiguous JSON lifecycles, protect crawl directories from standalone resolution and withhold omitted scores.
+- Publish rankings and activity together after a complete crawl, including exit `3`. Failed subnets score zero
+  without stale activity. Retain a verified snapshot during incomplete refreshes while its population and identities match.
+- Reject ambiguous JSON lifecycles and protect published rankings from standalone resolution and scoped overwrites.
 - Match credited detail feeds and aggregate momentum to the run's UTC window. Include upstream filtered skips once.
 
 ## [2.5.0] - 2026-12-18

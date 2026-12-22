@@ -63,16 +63,21 @@ def write_score_outputs(document: ResolutionDocument, output_dir: str | Path) ->
     written: list[Path] = []
     aggregate_path = output_path / "subnet-scores.json"
     report = _mapping(_read_json_optional(output_path / "crawl-report.json"))
-    if report.get("status") in {"running", "failed"} or report.get("pending_count") or report.get("failed"):
+    if report.get("status") in {"running", "failed"} or report.get("pending_count") or report.get("pending_netuids"):
         raise ValueError("cannot publish an incomplete crawl")
     if not score_document["scores"]:
         raise ValueError("cannot publish an empty ranking")
     run_id = report.get("run_id") or uuid4().hex
     score_document.update(run_id=run_id, complete=True, pending_count=0, published_at=datetime.now(UTC).isoformat())
     inaccessible = _netuid_set(report.get("skipped_inaccessible"))
+    failed = _netuid_set(report.get("failed"))
+    succeeded = _netuid_set(report.get("succeeded"))
+    if failed and (not succeeded or failed & succeeded or report.get("status") not in {"publishing", "complete"}):
+        raise ValueError("cannot publish an aborted or all-failed crawl")
+    terminal_failures = failed | (inaccessible - succeeded)
     for row in score_document["scores"]:
-        if row["status"] == "no_crawl" or (row["status"] == "crawl_failed" and row["netuid"] not in inaccessible):
-            raise ValueError("cannot publish scores with missing or failed crawl output")
+        if row["status"] == "no_crawl" or (row["status"] == "crawl_failed" and row["netuid"] not in terminal_failures):
+            raise ValueError("cannot publish scores with missing or unclassified crawl output")
 
     for score in score_document["scores"]:
         if not isinstance(score, dict):
@@ -185,6 +190,14 @@ def _score_input_for_netuid(
     report_state: CrawlReportState | None,
 ) -> SubnetScoreInput:
     subnet_document = document.for_netuid(netuid)
+    # A failed crawl takes precedence over any individual skipped targets.
+    if report_state is not None and netuid in report_state.failed_reasons:
+        return SubnetScoreInput(
+            netuid=netuid,
+            status="crawl_failed",
+            reason=report_state.failed_reasons[netuid] or "crawl failed",
+            raw_metrics=dict(ZERO_METRICS),
+        )
     attribution_rejection = targets_attribution_rejection(subnet_document.targets)
     all_targets_rejected = bool(subnet_document.targets) and all(
         target_attribution_rejection(target) is not None
@@ -220,14 +233,6 @@ def _score_input_for_netuid(
                 netuid=netuid,
                 status="attribution_rejected",
                 reason="; ".join(attribution_reasons[:3]),
-                raw_metrics=dict(ZERO_METRICS),
-            )
-        failed_reason = report_state.failed_reasons.get(netuid)
-        if failed_reason:
-            return SubnetScoreInput(
-                netuid=netuid,
-                status="crawl_failed",
-                reason=failed_reason,
                 raw_metrics=dict(ZERO_METRICS),
             )
         inaccessible_reasons = report_state.inaccessible_reasons.get(netuid)

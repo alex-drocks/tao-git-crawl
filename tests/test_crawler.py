@@ -637,8 +637,10 @@ def test_crawl_resolved_subnets_continues_after_unresolved_and_per_subnet_failur
     assert report.succeeded_netuids == [1]
     assert [(failure.netuid, failure.reason) for failure in report.failed] == [(2, "not found")]
     assert report.skipped_unresolved_netuids == [3]
-    assert (tmp_path / "out" / ".pending-crawl" / "subnets" / "1" / "crawl" / "summary.json").exists()
-    assert not (tmp_path / "out" / "subnet-scores.json").exists()
+    assert report.status == "complete" and not report.pending
+    assert (tmp_path / "out" / "subnets" / "1" / "crawl" / "summary.json").exists()
+    scores = json.loads((tmp_path / "out" / "subnet-scores.json").read_text())["scores"]
+    assert [s["status"] for s in scores] == ["no_crawlable_repositories", "crawl_failed", "unresolved"]
 
 
 def test_crawl_resolved_subnets_treats_non_success_crawl_status_as_failure(monkeypatch, tmp_path):

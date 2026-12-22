@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -30,7 +31,7 @@ from .registry import (
 )
 from .resolver import resolve_subnets, write_resolution_outputs
 
-# Acquisition finished with subnet failures. Distinct from fatal and usage errors.
+# A complete ranking was published with explicit per-subnet failures.
 EXIT_SUBNET_FAILURES = 3
 
 
@@ -220,7 +221,9 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "crawl":
-        recover_publication(args.output_dir)
+        full_snapshot = args.netuid is None and args.from_json is None
+        if full_snapshot:
+            recover_publication(args.output_dir)
         try:
             config = _resolver_config_from_args(args)
         except ResolverConfigError as exc:
@@ -232,13 +235,16 @@ def _run(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001 - CLI boundary reports provider failures
             print(f"failed to fetch subnet identity records: {exc}", file=sys.stderr)
             return 1
+        if not full_snapshot:
+            _check_crawl_scope(args.output_dir, {record.netuid for record in records})
+            recover_publication(args.output_dir)
         try:
             if not records:
                 raise ValueError("empty subnet identity snapshot")
             identity_events = reconcile_identity_epochs(
                 records,
                 args.output_dir,
-                full_snapshot=args.netuid is None and args.from_json is None,
+                full_snapshot=full_snapshot,
             )
         except Exception as exc:  # noqa: BLE001 - stale live output must not be silently retained
             print(f"failed to reconcile subnet identity epochs: {exc}", file=sys.stderr)
@@ -308,7 +314,22 @@ def _run(args: argparse.Namespace) -> int:
     raise ValueError(f"Unknown command {args.command!r}")
 
 
+def _check_crawl_scope(output: Path, requested: set[int]) -> None:
+    """Check membership under the writer lock before swap recovery or registration changes."""
+    try:
+        previous = json.loads((output / "subnet-scores.json").read_text(encoding="utf-8"))
+        published = {row["netuid"] for row in previous["scores"]}
+    except FileNotFoundError:
+        return
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("cannot verify existing population. Choose a separate --output-dir.") from exc
+    if published - requested:
+        raise ValueError("refusing to replace published scores with a subset. Choose a separate --output-dir.")
+
+
 def _crawl_exit_code(report: SubnetCrawlReport, *, fail_fast: bool) -> int:
+    if getattr(report, "status", "complete") != "complete":
+        return 1
     if not report.failed:
         return 0
     # A fail-fast abort or a run where every crawled subnet failed has no trustworthy ranking.

@@ -47,8 +47,7 @@ logger = logging.getLogger("tao-git-crawl.scheduler")
 DEFAULT_CRAWL_WINDOW_DAYS = 365
 DEFAULT_IDENTITY_CHECK_SECONDS = 900
 MAX_IDENTITY_GUARD_RUNS = 3
-# Exit 3 finished acquisition without replacing the published ranking. It still
-# participates in the bounded identity-change retry loop.
+# Exit 3 also publishes a complete generation and participates in identity retries.
 COMPLETED_CRAWL_EXIT_CODES = frozenset({0, EXIT_SUBNET_FAILURES})
 type IdentityFingerprint = tuple[tuple[int, int | None, str, tuple[str, ...]], ...]
 
@@ -250,9 +249,16 @@ def _run_crawl_with_identity_guard(
             _write_identity_guard_failure("published population or identity changed")
         exit_code = run_crawl(log_dir)
         observed_after = _fetch_live_identity_fingerprint_safely()
-        changed = observed_after is not None and before is not None and observed_after != before
+        # The CLI takes its own snapshots. It can see a different population
+        # or attribution even when the scheduler's two polls happen to agree.
+        published = (output / "subnet-scores.json").exists()
+        verified = observed_after is not None and published and _matches_snapshot(output, observed_after)
+        changed = observed_after is not None and (
+            (before is not None and observed_after != before)
+            or (exit_code in COMPLETED_CRAWL_EXIT_CODES and published and not verified)
+        )
         if not changed and exit_code not in COMPLETED_CRAWL_EXIT_CODES:
-            if observed_after is not None and _matches_snapshot(output, observed_after):
+            if verified:
                 logger.warning("Crawl failed. Retaining the verified snapshot for unchanged identities.")
                 return exit_code, observed_after
             reason = (
@@ -264,7 +270,7 @@ def _run_crawl_with_identity_guard(
             return exit_code, observed_after if observed_after is not None else before
         if not changed:
             return exit_code, observed_after if observed_after is not None else before
-        if (output / "subnet-scores.json").exists() and not _matches_snapshot(output, observed_after):
+        if published and not verified:
             _write_identity_guard_failure("subnet identity changed during crawl")
         after = observed_after
         if attempt < MAX_IDENTITY_GUARD_RUNS:

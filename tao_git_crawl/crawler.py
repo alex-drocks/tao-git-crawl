@@ -371,11 +371,19 @@ def crawl_resolved_subnets(
                     report.pending.discard(netuid)
                 publish_progress()
 
-        if failed or report.pending:
+        # An explicit failure is terminal. A fail-fast abort is incomplete
+        # even if the failure happened on the last target.
+        if report.pending or (failed and (fail_fast or not succeeded)):
             report.status = "failed"
         else:
             report.status = "publishing"
             publish_progress()
+            # A partial upstream run or a failed write may have left files
+            # behind. A failed row publishes its zero score alone.
+            for failure in failed:
+                partial = stage / "subnets" / str(failure.netuid) / "crawl"
+                if partial.exists():
+                    shutil.rmtree(partial)
             _retry_write(lambda: write_json_atomic(stage / "crawl-report.json", report.to_dict()))
             _retry_write(lambda: write_score_outputs(document, stage))
             if verify_identities is not None:

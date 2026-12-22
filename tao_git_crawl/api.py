@@ -23,7 +23,7 @@ from .activity_filter import (
 from .credit import Commit, Window, credited_changes, credited_commits, history_commits
 from .identity_epochs import IDENTITY_HISTORY_SCHEMA_VERSION, IDENTITY_RECONCILIATION_FILENAME
 from .models import CreditExclusion
-from .publication import published_scores
+from .publication import file_version, published_scores
 
 DEFAULT_OUTPUT_DIR = Path("/data/output")
 DEFAULT_HOST = "0.0.0.0"
@@ -148,10 +148,9 @@ def handle_api_request(output_dir: str | Path, raw_target: str) -> ApiResponse:
 def _generation(output: Path) -> tuple:
     # A request (especially a cold overview scan) can span a whole promotion.
     result = []
-    for name in ("subnet-scores.json", IDENTITY_RECONCILIATION_FILENAME):
+    for name in ("subnet-scores.json", IDENTITY_RECONCILIATION_FILENAME, "subnets"):
         try:
-            stat = (output / name).stat()
-            result.append((stat.st_ino, stat.st_mtime_ns))
+            result.append(file_version((output / name).stat()))
         except FileNotFoundError:
             result.append(None)
     return tuple(result)
@@ -257,10 +256,10 @@ def get_subnet_dataset(
 
     if dataset in JSON_DATASETS:
         if dataset == "summary":
-            _require_current_crawl_output(output_path, netuid)
+            report_state = _require_current_crawl_output(output_path, netuid)
             return _summary_with_score(
                 _read_json_required(crawl_dir / JSON_DATASETS[dataset]),
-                _published_row(_crawl_report_state(output_path), netuid),
+                _published_row(report_state, netuid),
                 crawl_dir,
             )
         if dataset == "manifest":
@@ -551,24 +550,20 @@ def _subnet_overview(subnet_dir: Path, *, report_state: ApiCrawlReportState | No
 
 def _subnet_overview_cache_key(subnet_dir: Path, report_state: ApiCrawlReportState | None) -> object:
     netuid = int(subnet_dir.name)
-    return (
-        _is_current_crawl_output(report_state, netuid),
-        json.dumps(_published_row(report_state, netuid), sort_keys=True),
-        json.dumps(_current_crawl_payload(report_state, netuid), sort_keys=True),
-        (subnet_dir.parents[1] / IDENTITY_RECONCILIATION_FILENAME).exists(),
-        _directory_fingerprint(subnet_dir),
-        _directory_fingerprint(subnet_dir / "crawl"),
-    )
-
-
-def _directory_fingerprint(directory: Path) -> tuple[tuple[str, int, int, int], ...]:
-    """Identify the files directly inside ``directory``; atomic replacement changes the inode."""
-    try:
-        with os.scandir(directory) as entries:
-            stats = [(entry.name, entry.stat()) for entry in entries if entry.is_file()]
-    except OSError:
-        return ()
-    return tuple(sorted((name, stat.st_ino, stat.st_mtime_ns, stat.st_size) for name, stat in stats))
+    # Only these files feed the overview. Avoid enumerating every dataset
+    # and diagnostic file on every request.
+    names = ("subnet-targets.json", "unresolved.json", "identity-epoch.json")
+    if _is_current_crawl_output(report_state, netuid):
+        names += (
+            "crawl", "crawl/summary.json", "crawl/activity.json", "crawl/commits.jsonl", "crawl/file_changes.jsonl",
+        )
+    versions = []
+    for name in names:
+        try:
+            versions.append(file_version((subnet_dir / name).stat()))
+        except FileNotFoundError:
+            versions.append(None)
+    return _published_row(report_state, netuid), _current_crawl_payload(report_state, netuid), versions
 
 
 def _build_subnet_overview(
@@ -669,10 +664,10 @@ def _subnet_dir(output_dir: Path, netuid: int) -> Path:
     return subnet_dir
 
 
-def _require_current_crawl_output(output_dir: Path, netuid: int) -> None:
+def _require_current_crawl_output(output_dir: Path, netuid: int) -> ApiCrawlReportState | None:
     report_state = _crawl_report_state(output_dir)
     if _is_current_crawl_output(report_state, netuid):
-        return
+        return report_state
     current_crawl = _current_crawl_payload(report_state, netuid) or {}
     reason = current_crawl.get("reason") or current_crawl.get("status") or "not crawled in current report"
     raise ApiProblem(HTTPStatus.NOT_FOUND, f"current crawl did not produce subnet {netuid}: {reason}")

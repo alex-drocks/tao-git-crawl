@@ -99,13 +99,14 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
     reconcile_identity_epochs(records, output_dir, full_snapshot=True)
     document = resolve_subnets(records, target_label="bittensor-subnets")
     write_resolution_outputs(document, output_dir)
+    target = "bittensor-subnet-7-registration-11"
     crawl_dir = output_dir / "subnets" / "7" / "crawl"
     crawl_dir.mkdir()
     _write_json(
         output_dir / "crawl-report.json",
         {
             "run_id": "snapshot-e2e",
-            "succeeded": [{"netuid": 7, "target": "bittensor-subnet-7"}],
+            "succeeded": [{"netuid": 7, "target": target}],
             "failed": [],
             "skipped_unresolved_netuids": [],
             "skipped_inaccessible": [],
@@ -116,7 +117,7 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
         {
             "status": "success",
             "snapshot_id": "snapshot-e2e",
-            "org": "bittensor-subnet-7",
+            "org": target,
             "run_id": "run-e2e",
             "ref_scope": "default-branch",
             "history_since": "2026-01-01",
@@ -150,7 +151,7 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
         [
             {
                 "run_id": "run-e2e",
-                "org": "bittensor-subnet-7",
+                "org": target,
                 "repo": "acme/api",
                 "sha": "code-a",
                 "path": "src/app.py",
@@ -160,7 +161,7 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
             },
             {
                 "run_id": "run-e2e",
-                "org": "bittensor-subnet-7",
+                "org": target,
                 "repo": "acme/api",
                 "sha": "code-b",
                 "path": "README.md",
@@ -170,7 +171,7 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
             },
             {
                 "run_id": "run-e2e",
-                "org": "bittensor-subnet-7",
+                "org": target,
                 "repo": "acme/api",
                 "sha": "lock-only",
                 "path": "package-lock.json",
@@ -185,7 +186,7 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
         [
             {
                 "run_id": "run-e2e",
-                "org": "bittensor-subnet-7",
+                "org": target,
                 "repo": "acme/api",
                 "sha": "code-a",
                 "authored_at": "2026-01-01T12:00:00Z",
@@ -196,7 +197,7 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
             },
             {
                 "run_id": "run-e2e",
-                "org": "bittensor-subnet-7",
+                "org": target,
                 "repo": "acme/api",
                 "sha": "code-b",
                 "authored_at": "2026-01-02T00:00:00Z",
@@ -207,7 +208,7 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
             },
             {
                 "run_id": "run-e2e",
-                "org": "bittensor-subnet-7",
+                "org": target,
                 "repo": "acme/api",
                 "sha": "lock-only",
                 "authored_at": "2026-01-02T00:00:00Z",

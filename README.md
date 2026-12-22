@@ -131,8 +131,11 @@ crawl. The CLI locks the output directory against concurrent writers. The defaul
 before publication and retries detected changes. Publication briefly uses the same sentinel while swapping the
 subnet tree and replacing the aggregate last. The next crawl recovers an interrupted swap.
 
-A failed or unfinished run leaves the previous complete snapshot available only for the same population, identities
-and resolution. A registration change invalidates the ranking for the whole population because it affects all ranks.
+When every subnet has a final outcome, a run with both successes and explicit subnet failures publishes the
+full ranking and exits with code `3`. A persistently failing subnet can therefore stay at zero while healthy
+subnets receive fresh scores. An unfinished run, a `--fail-fast` abort, failure of every attempted crawl or a
+publication error leaves the previous verified snapshot available only for the same population, identities and
+resolution. A registration change invalidates the ranking for the whole population because it affects all ranks.
 Without a verified snapshot, `/api/scores` returns `503`, embedded scores are null and no per-subnet score is served.
 This also applies on upgrade until the first complete crawl with generation metadata. Update the crawler and API
 together and let that crawl finish before enabling a file reader on a legacy volume.
@@ -164,14 +167,15 @@ Diagnostic crawl-file endpoints such as `/failures`, `/excluded`, and `/crawl-ru
 
 `/api/crawl-report` tracks the latest attempt. Its `run_id`, `status`, `pending_netuids`, `pending_count`,
 `failed_count` and outcome lists distinguish outstanding work from completed failures. `complete` becomes true
-only after publication. Both aggregate API responses include a separate `crawl_progress` summary.
+after publication, including on exit `3`. A terminal GitHub 404 goes in `skipped_inaccessible` and does not
+increase `failed_count`. Both aggregate API responses include a separate `crawl_progress` summary.
 The score aggregate's own `run_id`, `published_at`, `complete` and `pending_count` describe the published ranking.
 Each row carries that generation's `snapshot_id` and its registration `epoch_id`. Compare the two run IDs to tell
 when a refresh is serving an earlier snapshot.
 
-`current_crawl`, summary, activity and datasets follow the published scores. An unresolved, inaccessible,
-attribution-rejected or omitted subnet has no current crawl data. Those dataset endpoints return JSON `404`.
-A scoped run leaves omitted histories on disk and excludes their scores from every API endpoint.
+`current_crawl`, summary, activity and datasets follow the published scores. A subnet with a `crawl_failed`,
+`unresolved` or `attribution_rejected` score has no published `crawl/` directory. Its summary and activity
+are null and its crawl dataset endpoints return JSON `404`. Its zero score and reason remain available.
 
 ### Subnet Activity
 
@@ -208,8 +212,9 @@ local to that subset and are not comparable to a full-network ranking. The weigh
 so the top subnet score is `100.00`; the pre-rescale value is retained as `composite_score` for inspection. Each score
 also includes `score_momentum`, a 0-100 frontend-friendly 30-day momentum score, plus `rank` and `rank_total` fields for
 frontend display, where rank `1` is the top subnet and equal scores share the same rank. Unresolved GitHub metadata,
-terminal GitHub 404s, attribution-rejected targets and subnets with no crawlable repositories score `0`.
-An acquisition failure or missing output prevents publication of the entire new ranking.
+attribution-rejected targets and subnets with no crawlable repositories score `0`. Explicit subnet failures and
+targets that remain inaccessible after fallback also score `0` with status `crawl_failed`. All these rows count
+toward `rank_total`. A pending subnet or missing output for a reported success prevents publication.
 `raw_metrics` contains source counts and 30-day momentum sub-metric counts; the derived 30-day display score is exposed
 only as top-level `score_momentum`.
 
@@ -296,9 +301,11 @@ API URL, such as `http://127.0.0.1:8080`. The stable aggregate integration endpo
 host port in the consumer URL.
 
 TaoFlows can continue to read scores, fetch subnet details, check exact score equality and registration, and reread
-scores. A failed refresh should preserve its last accepted snapshot. The public `/api/git-scores` refresh time can
-advance when TaoFlows reads the same snapshot again. For source freshness, a consumer can deduplicate by `run_id`
-and display `published_at` separately from its ingestion time.
+scores. Keep the last accepted snapshot if that check fails. A complete generation can include `crawl_failed` rows.
+For source freshness, use the score aggregate's `run_id` and `published_at`. The `crawl_progress.run_id` identifies
+the latest attempt, and the public `/api/git-scores` refresh time can advance on a repeat read of the same generation.
+File consumers should check the reconciliation sentinel and reread `subnet-scores.json` after checking the row
+and epoch files, since a directory swap can span multiple reads.
 
 To serve a public read-only API, keep Docker bound to `127.0.0.1` and put a reverse proxy such as Caddy, nginx, Traefik, or Cloudflare Tunnel in front of it. The API includes a generous in-memory guardrail of `1200` requests per `60` seconds per TCP peer and returns `429` with `Retry-After` when exceeded. This is enough to stop accidental or blunt direct abuse, but the proxy should still handle TLS, compression, caching, stricter public request limits, and any authentication or allowlists you want. Because Docker sees a reverse proxy as one peer, high-traffic public deployments should enforce request limits at the proxy and raise or disable the backend limit if needed. For browser frontends on another origin, set `TAO_API_CORS_ORIGIN` to that website origin, or leave the default `*` only when you intentionally want an open public API.
 
@@ -446,7 +453,9 @@ top-level `registered_at` block from `NetworkRegisteredAt`; crawling fails close
 `resolve` command can still inspect rows without it. Use a separate output directory for `resolve` once a directory
 contains crawl data. The top-level `registration_block` alias is accepted. Nested identity fields never set the
 registration. Duplicate netuids, repeated JSON keys and conflicting aliases are rejected before reconciliation.
-JSON inputs are scoped, so omitted netuids are not archived as deregistered.
+JSON inputs are scoped, so omitted netuids are not archived as deregistered. Use a separate `--output-dir` for a
+`--netuid` selection or JSON subset. The CLI refuses a scoped crawl that would omit any published netuid before
+changing registrations, targets or crawl progress. A full live crawl still reconciles deregistered slots.
 
 The default Finney endpoint is `wss://entrypoint-finney.opentensor.ai:443`. Use `--endpoint` for a self-hosted or archive node.
 Live resolution covers every active subnet in `NetworksAdded`; JSON resolution keeps every listed netuid from `1` up to
@@ -488,7 +497,7 @@ totals. A complete crawl report alone cannot prove that upstream Git history is 
 | Code | Meaning |
 | ---- | ------- |
 | `0` | Every crawled subnet succeeded. |
-| `3` | Acquisition finished with some failed subnets. No new ranking was published. |
+| `3` | Published a complete ranking with at least one successful crawl and one or more explicit subnet failures. |
 | `1` | Fatal snapshot, reconciliation, config or publication error, a `--fail-fast` abort, or all crawled subnets failed. |
 | `2` | Invalid command-line arguments. |
 

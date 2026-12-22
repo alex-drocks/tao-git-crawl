@@ -1,6 +1,7 @@
 """Exercise CLI acquisition, the scheduler guard, and the public and file reader contracts."""
 
 import json
+import os
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,7 +63,7 @@ def run(tmp_path, monkeypatch):
             "summary.json": {
                 "org": result.target,
                 "run_id": result.run.run_id,
-                "status": "success",
+                "status": result.run.status,
                 "repositories": {"crawled": 1},
                 "history_since": "2025-12-22",
             },
@@ -73,9 +74,9 @@ def run(tmp_path, monkeypatch):
             (directory / name).write_text(json.dumps(row))
         return list(directory.iterdir())
 
-    def invoke(*args, rows=ROWS, command="crawl"):
+    def invoke(*args, rows=ROWS, command="crawl", directory=output):
         fixture.write_text(json.dumps(rows))
-        return cli.main([command, "--from-json", str(fixture), "--output-dir", str(output), *args])
+        return cli.main([command, "--from-json", str(fixture), "--output-dir", str(directory), *args])
 
     state.invoke = invoke
     monkeypatch.setattr(crawler, "crawl_repositories", acquire)
@@ -101,6 +102,7 @@ def assert_snapshot(output, lines):
         assert detail["identity_epoch"] == read(subnet / "identity-epoch.json")
         assert score["epoch_id"] == f"registration-{detail['identity_epoch']['registered_at']}"
         if n in lines:
+            assert detail["summary"]["crawl"]["target"] == f"bittensor-subnet-{n}-{score['epoch_id']}"
             assert detail["summary"]["score"] == get(output, base + "/summary")["score"] == score
             assert detail["activity"]["totals"]["lines_added"] == lines[n]
             assert get(output, base + "/file-changes")["data"][0]["lines_added"] == lines[n]
@@ -143,49 +145,186 @@ def test_cold_progress_restart_and_atomic_refresh(run):
     assert get(out, "/api/scores")["scores"][0]["rank"] == 1
 
 
-@pytest.mark.parametrize(("failed", "args", "code"), [({2}, [], 3), ({1}, ["--fail-fast"], 1), ({1, 2}, [], 1)])
-def test_failed_refresh_never_replaces_verified_scores(run, failed, args, code):
+def assert_failed_row(out, n, reason):
+    base = f"/api/subnets/{n}"
+    subnet = out / "subnets" / str(n)
+    detail = get(out, base)
+    score = get(out, base + "/score")
+    assert score == detail["score"] == read(subnet / "score.json")
+    assert score["status"] == "crawl_failed" and reason in score["reason"]
+    assert score["score"] == score["score_momentum"] == score["composite_score"] == score["percentile"] == 0
+    assert score["raw_metrics"] == scoring.ZERO_METRICS
+    assert detail["current_crawl"] == {"current": False, "status": "crawl_failed", "reason": score["reason"]}
+    assert detail["summary"] is detail["activity"] is None
+    assert not detail["has_crawl"] and not (subnet / "crawl").exists()
+    for route in ("activity", "summary", "manifest", *api.JSONL_DATASETS):
+        get(out, base + "/" + route, 404)
+    return score
+
+
+def test_repeated_terminal_failure_advances_healthy_ranks_and_discards_old_activity(run):
+    rows = [*ROWS, {"netuid": 4, "registered_at": 44, "github_repo": "team/four"}]
+    run.lines[4] = 900
+    assert run.invoke(rows=rows) == 0
+    out = run.output
+    assert get(out, "/api/subnets")["data"][3]["activity"]["totals"]["lines_added"] == 900
+    previous = get(out, "/api/scores")
+    run.fail = {4}
+    for lines, rank in [(3, 2), (300, 1)]:
+        run.lines[1] = lines
+        assert run.invoke(rows=rows) == 3
+        current = get(out, "/api/scores")
+        progress = get(out, "/api/crawl-report")
+        assert progress["complete"] and progress["status"] == "complete" and progress["pending_netuids"] == []
+        assert progress["failed_count"] == 1 and progress["failed"][0]["netuid"] == 4
+        assert current["run_id"] == progress["run_id"] != previous["run_id"]
+        assert current["complete"] and current["pending_count"] == 0 and current["published_at"]
+        assert current["scores"][0]["rank"] == rank
+        assert current["scores"][0]["score"] != previous["scores"][0]["score"]
+        assert current["scores"][0]["raw_metrics"]["credited_lines_added"] == lines
+        assert current["scores"][3] == assert_failed_row(out, 4, "offline failure")
+        details = get(out, "/api/subnets")["data"]
+        assert details[0]["activity"]["totals"]["lines_added"] == lines
+        assert details[3]["activity"] is None
+        assert [d["score"] for d in details] == current["scores"] == get(out, "/api/scores")["scores"]
+        assert all(s["rank_total"] == 4 and s["snapshot_id"] == current["run_id"] for s in current["scores"])
+        previous = current
+
+
+def test_cold_completed_run_with_partial_upstream_output(run, monkeypatch):
+    acquire = crawler.crawl_repositories
+
+    def partial(target, *args, **kwargs):
+        result = acquire(target, *args, **kwargs)
+        if result.netuid == 1:
+            result.run.status = "partial"
+        return result
+
+    monkeypatch.setattr(crawler, "crawl_repositories", partial)
+    # An individual rejected target must not mask the failure of the
+    # remaining repository or turn the partial output into activity.
+    targets = "https://github.com/team/one https://github.com/opentensor/subtensor"
+    assert run.invoke(rows=[{**ROWS[0], "github_repo": targets}, *ROWS[1:]]) == 3
+    assert get(run.output, "/api/crawl-report")["skipped_attribution"][0]["netuid"] == 1
+    scores = get(run.output, "/api/scores")
+    assert scores["scores"][0] == assert_failed_row(run.output, 1, "status partial")
+    assert scores["scores"][1]["score"] == 100 and scores["scores"][1]["rank_total"] == 3
+    assert scores["scores"][2]["status"] == "unresolved"
+    assert scores["crawl_progress"]["complete"] and scores["crawl_progress"]["failed_count"] == 1
+
+
+def test_inaccessible_skip_replaces_activity_without_counting_as_failure(run, monkeypatch):
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    lookup = crawler.list_repositories_from_urls
+
+    def inaccessible(urls, **kwargs):
+        if urls[0].endswith("/two"):
+            raise crawler.GitHubAPIError("missing target", status_code=404)
+        return lookup(urls, **kwargs)
+
+    monkeypatch.setattr(crawler, "list_repositories_from_urls", inaccessible)
+    assert run.invoke() == 0
+    progress = get(run.output, "/api/crawl-report")
+    assert progress["complete"] and progress["run_id"] != old and not progress["failed"]
+    assert [s["netuid"] for s in progress["skipped_inaccessible"]] == [2]
+    assert_failed_row(run.output, 2, "GitHub target inaccessible")
+
+
+@pytest.mark.parametrize(("failed", "args"), [({1}, ["--fail-fast"]), ({2}, ["--fail-fast"]), ({1, 2}, [])])
+def test_failed_refresh_never_replaces_verified_scores(run, failed, args):
     assert run.invoke() == 0
     old = assert_snapshot(run.output, run.lines)
     run.fail = failed
     run.lines = {1: 500, 2: 100}
-    assert run.invoke(*args) == code
+    assert run.invoke(*args) == 1
     assert assert_snapshot(run.output, {1: 3, 2: 30}) == old
     progress = get(run.output, "/api/crawl-report")
     assert progress["status"] == "failed" and not progress["complete"]
-    assert progress["pending_count"] == (1 if args else 0)
+    assert progress["pending_count"] == (1 if failed == {1} else 0)
     assert {item["netuid"] for item in progress["failed"]} == failed
 
 
-def test_cold_failure_exposes_progress_but_no_scores(run):
+@pytest.mark.parametrize("missing", [True, False])
+def test_missing_or_misbound_success_cannot_publish_alongside_terminal_failure(run, missing):
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+
+    def break_first_summary(n):
+        if n == 2:
+            path = run.output / ".pending-crawl/subnets/1/crawl/summary.json"
+            if missing:
+                path.unlink()
+            else:
+                path.write_text(json.dumps({**read(path), "org": "bittensor-subnet-1-registration-99"}))
+
+    run.watch = break_first_summary
     run.fail = {2}
-    assert run.invoke() == 3
-    get(run.output, "/api/scores", 503)
-    get(run.output, "/api/subnets/1/score", 404)
-    assert get(run.output, "/api/crawl-report")["pending_count"] == 0
-    run.fail.add(1)
     assert run.invoke() == 1
+    report = get(run.output, "/api/crawl-report")
+    assert report["status"] == "failed" and report["failed_count"] == 1
+    assert report["succeeded"][0]["netuid"] == 1
+    assert assert_snapshot(run.output, run.lines) == old
+
+
+@pytest.mark.parametrize(("failed", "args"), [({1, 2}, []), ({2}, ["--fail-fast"])])
+def test_cold_failure_exposes_progress_but_no_scores(run, failed, args):
+    run.fail = failed
+    assert run.invoke(*args) == 1
+    get(run.output, "/api/scores", 503)
+    assert not (run.output / "subnet-scores.json").exists()
+    assert all(row["score"] is row["activity"] is None for row in get(run.output, "/api/subnets")["data"])
+    assert get(run.output, "/api/crawl-report")["pending_count"] == 0
     get(run.output, "/health", 503)
-    assert len(get(run.output, "/api/crawl-report")["failed"]) == 2
+    assert len(get(run.output, "/api/crawl-report")["failed"]) == len(failed)
     run.fail.clear()
     assert run.invoke() == 0
     assert_snapshot(run.output, run.lines)
 
 
-def test_scope_and_registration_rollover_with_warm_cache(run):
+def test_scoped_crawl_requires_separate_output_before_any_identity_changes(run, tmp_path, capsys):
     out = run.output
     assert run.invoke() == 0
     old = assert_snapshot(out, run.lines)
     replacement = [{**ROWS[0], "registered_at": 44, "subnet_name": "New", "github_repo": "team/new"}]
     assert run.invoke(command="resolve", rows=replacement) == 1
+
+    def files():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in out.rglob("*") if p.is_file()}
+
+    before = files()
+    assert run.invoke("--netuid", "1") == 1
+    assert run.invoke(rows=replacement) == 1
+    assert capsys.readouterr().err.count("separate --output-dir") == 3
+    assert files() == before
     assert assert_snapshot(out, run.lines) == old
-    assert run.invoke("--netuid", "1") == 0
-    assert get(out, "/api/scores")["scores"][0]["rank_total"] == 1
-    assert (out / "subnets/2/crawl/commits.jsonl").exists()
-    assert get(out, "/api/subnets/2")["score"] is None
-    assert get(out, "/api/subnets")["data"][1]["activity"] is None
-    get(out, "/api/subnets/2/score", 404)
-    run.fail = {1}
+    scoped = tmp_path / "scoped"
+    assert run.invoke("--netuid", "1", directory=scoped) == 0
+    assert get(scoped, "/api/scores")["scores"][0]["rank_total"] == 1
+    assert run.invoke(rows=replacement, directory=scoped) == 0
+    assert get(scoped, "/api/subnets/1")["identity_epoch"]["registered_at"] == 44
+
+
+def test_only_full_live_crawl_can_remove_deregistered_slots(run, monkeypatch):
+    monkeypatch.setattr(cli, "_provider_from_args", lambda args: JsonSubnetIdentityProvider(run.fixture))
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    command = ["crawl", "--output-dir", str(run.output), "--verify-identities"]
+    assert cli.main([*command, "--netuid", "1"]) == 1
+    assert assert_snapshot(run.output, run.lines) == old
+
+    run.fixture.write_text(json.dumps(ROWS[:1]))
+    assert cli.main(command) == 0
+    assert get(run.output, "/api/scores")["scores"][0]["rank_total"] == 1
+    assert {e["netuid"] for e in get(run.output, "/api/identity-history")["events"]} == {2, 3}
+
+
+def test_registration_rollover_with_warm_cache(run):
+    out = run.output
+    assert run.invoke() == 0
+    assert_snapshot(out, run.lines)
+    replacement = [{**ROWS[0], "registered_at": 44, "subnet_name": "New", "github_repo": "team/new"}, *ROWS[1:]]
+    run.fail = {1, 2}
     assert run.invoke(rows=replacement) == 1
     get(out, "/api/scores", 503)
     assert get(out, "/api/subnets/1")["score"] is None
@@ -198,14 +337,31 @@ def test_scope_and_registration_rollover_with_warm_cache(run):
     assert row["summary"]["credited_repositories"] == ["team/new"]
 
 
-def test_tampered_marker_invalidates_entire_ranking(run):
+@pytest.mark.parametrize(
+    ("path", "change"),
+    [
+        ("subnets/1/identity-epoch.json", {"registered_at": 99}),
+        ("subnets/1/crawl/summary.json", {"org": "bittensor-subnet-2-registration-22"}),
+        ("subnets/1/crawl/summary.json", {"org": "bittensor-subnet-1-registration-99"}),
+        ("subnet-targets.json", {"target": "other"}),
+    ],
+)
+def test_tampered_binding_invalidates_entire_warm_ranking(run, path, change):
     assert run.invoke() == 0
-    assert_snapshot(run.output, run.lines)
-    marker = run.output / "subnets/1/identity-epoch.json"
-    marker.write_text(json.dumps({**read(marker), "registered_at": 99}))
+    old = assert_snapshot(run.output, run.lines)
+    marker = run.output / path
+    stat = marker.stat()
+    original = marker.read_bytes()
+    replacement = marker.with_suffix(".tmp")
+    replacement.write_text(json.dumps({**read(marker), **change}, indent=2, sort_keys=True) + "\n")
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    replacement.replace(marker)
     get(run.output, "/api/scores", 503)
     assert all(row["score"] is None for row in get(run.output, "/api/subnets")["data"])
     get(run.output, "/api/subnets/2/score", 404)
+    get(run.output, "/api/subnets/2/commits", 404)
+    marker.write_bytes(original)
+    assert assert_snapshot(run.output, run.lines) == old
 
 
 def test_publication_retry_is_separate_from_acquisition(run, monkeypatch):
@@ -265,12 +421,40 @@ def test_guarded_refresh_keeps_only_matching_snapshot(run, monkeypatch, tmp_path
     get(run.output, "/api/scores", 503)
 
 
-def test_guard_checks_again_before_publication(run):
+@pytest.mark.parametrize("change", [{"registered_at": 55}, {"github_repo": "team/new"}])
+def test_guard_checks_failed_identity_again_before_publication(run, change):
     assert run.invoke() == 0
-    run.watch = lambda n: run.fixture.write_text(json.dumps([{**ROWS[0], "registered_at": 55}]))
+    run.fail = {2}
+    changed = [ROWS[0], {**ROWS[1], **change}, ROWS[2]]
+    run.watch = lambda n: run.fixture.write_text(json.dumps(changed))
     assert run.invoke("--verify-identities") == 1
     get(run.output, "/api/scores", 503)
+    get(run.output, "/api/subnets/1/commits", 404)
     assert get(run.output, "/api/crawl-report")["status"] == "failed"
+
+
+def test_scheduler_checks_published_identity_even_if_both_polls_match(run, monkeypatch, tmp_path):
+    assert run.invoke() == 0
+    current = scheduler._identity_fingerprint(list(JsonSubnetIdentityProvider(run.fixture).fetch()))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    run.fail = {2}
+    # Both scheduler polls see the same identity, but the CLI saw a different
+    # target at both of its reads during the first attempt.
+    transient = [ROWS[0], {**ROWS[1], "github_repo": "team/transient"}, ROWS[2]]
+    attempts = []
+
+    def crawl(log_dir):
+        if attempts:
+            get(run.output, "/api/scores", 503)
+        code = run.invoke("--verify-identities", rows=ROWS if attempts else transient)
+        attempts.append(code)
+        return code
+
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (3, current)
+    assert attempts == [3, 3]
+    assert scheduler._matches_snapshot(run.output, current)
+    assert_failed_row(run.output, 2, "offline failure")
 
 
 def test_restart_between_tree_rename_and_score_commit_recovers_previous(run, monkeypatch):
@@ -289,8 +473,10 @@ def test_restart_between_tree_rename_and_score_commit_recovers_previous(run, mon
         with pytest.raises(KeyboardInterrupt):
             run.invoke()
     get(run.output, "/api/scores", 503)
-    run.fail = {2}
-    assert run.invoke() == 3
+    assert run.invoke("--netuid", "1") == 1
+    assert read(run.output / "identity-reconciliation.json")["status"] == "publishing"
+    run.fail = {1, 2}
+    assert run.invoke() == 1
     assert assert_snapshot(run.output, {1: 3, 2: 30}) == old
     run.fail.clear()
     assert run.invoke() == 0

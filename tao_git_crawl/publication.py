@@ -7,10 +7,11 @@ import os
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from .atomic_io import write_json_atomic
-from .identity_epochs import IDENTITY_EPOCH_SCHEMA_VERSION, IDENTITY_RECONCILIATION_FILENAME
+from .identity_epochs import IDENTITY_EPOCH_SCHEMA_VERSION, IDENTITY_RECONCILIATION_FILENAME, epoch_scoped_target
 
 
 @contextmanager
@@ -24,19 +25,37 @@ def output_writer(output: Path) -> Iterator[None]:
         yield
 
 
+def file_version(stat: os.stat_result) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=512)
+def _read_binding(path: Path, version: tuple[int, ...]) -> dict:
+    """Cache only private verification inputs. Never cache an error or a racing replacement."""
+    with path.open(encoding="utf-8") as handle:
+        payload = json.load(handle)
+        if file_version(os.fstat(handle.fileno())) != version:
+            raise OSError("publication changed while reading")
+        return payload
+
+
+def _binding(path: Path) -> dict:
+    return _read_binding(path, file_version(path.stat()))
+
+
 def published_scores(output: Path) -> dict | None:
     """Only accept a whole generation bound to the current population and registration markers."""
     if (output / IDENTITY_RECONCILIATION_FILENAME).exists():
         return None
     try:
         aggregate = json.loads((output / "subnet-scores.json").read_text(encoding="utf-8"))
-        targets = json.loads((output / "subnet-targets.json").read_text(encoding="utf-8"))
+        targets = _binding(output / "subnet-targets.json")
         epochs = targets["identity_epochs"]
         rows = aggregate["scores"]
         run_id = aggregate["run_id"]
         if not run_id or aggregate["complete"] is not True or aggregate["pending_count"] != 0:
             return None
-        if not rows or len(rows) != len(epochs):
+        if not rows or len(rows) != len(epochs) or aggregate["target"] != targets["target"]:
             return None
         seen = set()
         for row in rows:
@@ -53,7 +72,7 @@ def published_scores(output: Path) -> dict | None:
             }:
                 return None
             subnet = output / "subnets" / str(netuid)
-            marker = json.loads((subnet / "identity-epoch.json").read_text(encoding="utf-8"))
+            marker = _binding(subnet / "identity-epoch.json")
             if not (
                 marker["schema_version"] == IDENTITY_EPOCH_SCHEMA_VERSION
                 and marker["netuid"] == netuid
@@ -64,8 +83,13 @@ def published_scores(output: Path) -> dict | None:
             ):
                 return None
             if row["status"] in {"scored", "no_crawlable_repositories"}:
-                summary = json.loads((subnet / "crawl" / "summary.json").read_text(encoding="utf-8"))
-                if summary["snapshot_id"] != run_id or summary["status"] != "success":
+                summary = _binding(subnet / "crawl" / "summary.json")
+                expected_target = epoch_scoped_target(f"bittensor-subnet-{netuid}", row["epoch_id"])
+                if (
+                    summary["snapshot_id"] != run_id
+                    or summary["status"] != "success"
+                    or summary["org"] != expected_target
+                ):
                     return None
         return aggregate
     except (OSError, KeyError, TypeError, ValueError):
@@ -103,10 +127,12 @@ def promote(output: Path, stage: Path, run_id: str) -> None:
     # directory always replaces a whole old one, including all its JSONL files.
     if live.exists():
 
-        def replaced(directory: str, names: list[str]) -> set[str]:
+        def replaced(directory: str, _names: list[str]) -> set[str]:
             relative = Path(directory).relative_to(live)
             new = stage / "subnets" / relative
-            return {name for name in names if name in {"score.json", "crawl"} and (new / name).exists()}
+            # A staged score replaces *all* previous activity for that row,
+            # including when a failure or skip produced no crawl directory.
+            return {"score.json", "crawl"} if (new / "score.json").exists() else set()
 
         shutil.copytree(live, stage / "subnets", copy_function=os.link, dirs_exist_ok=True, ignore=replaced)
     # Verify the bindings before retiring a good tree. Library callers
