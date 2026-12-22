@@ -10,6 +10,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Use this section for changes that have merged but have not been released yet.
 Move entries into a dated version section when cutting the next tag.
 
+## [2.6.2] - 2026-12-22
+
 ### Changed
 
 - Track the public repositories of SN94 Cathedral, SN126 Attelier and SN140 Honmono. Their on-chain GitHub links return
@@ -365,7 +367,8 @@ Move entries into a dated version section when cutting the next tag.
 
 - Keep local runtime state directories out of git and Docker build contexts.
 
-[Unreleased]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.6.1...HEAD
+[Unreleased]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.6.2...HEAD
+[2.6.2]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.6.1...v2.6.2
 [2.6.1]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.4.1...v2.5.0
