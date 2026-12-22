@@ -14,6 +14,7 @@ from git_crawl.github import token_from_env
 from .atomic_io import write_json_atomic
 from .crawler import SubnetCrawlReport, crawl_resolved_subnets
 from .identity_epochs import IDENTITY_RECONCILIATION_FILENAME, identity_epoch, reconcile_identity_epochs
+from .models import SubnetIdentityRecord
 from .overrides import ResolverConfig, ResolverConfigError, load_resolver_config
 from .providers import (
     DEFAULT_ENDPOINT,
@@ -35,7 +36,7 @@ from .resolver import resolve_subnets, write_resolution_outputs
 # A complete ranking was published with explicit per-subnet failures.
 EXIT_SUBNET_FAILURES = 3
 
-# A brief RPC outage must not discard a finished crawl.
+# A brief RPC outage must not stop a scheduled crawl or discard a finished one.
 IDENTITY_CHECK_RETRY_DELAYS = (5, 15, 30, 60)
 
 
@@ -232,8 +233,19 @@ def _run(args: argparse.Namespace) -> int:
             print(f"failed to load resolver config: {exc}", file=sys.stderr)
             return 1
         provider = _provider_from_args(args)
+
+        def read_identities(retry_delays: Sequence[int]) -> list[SubnetIdentityRecord]:
+            for delay in retry_delays:
+                try:
+                    return list(provider.fetch(netuids=args.netuid))
+                except Exception as exc:  # noqa: BLE001 - the last attempt reports the failure
+                    print(f"identity check failed, retrying in {delay}s: {exc}", file=sys.stderr)
+                    time.sleep(delay)
+            return list(provider.fetch(netuids=args.netuid))
+
         try:
-            records = list(provider.fetch(netuids=args.netuid))
+            # A one-off crawl reports a bad endpoint at once. A scheduled one waits out a brief outage.
+            records = read_identities(IDENTITY_CHECK_RETRY_DELAYS if args.verify_identities else ())
         except Exception as exc:  # noqa: BLE001 - CLI boundary reports provider failures
             print(f"failed to fetch subnet identity records: {exc}", file=sys.stderr)
             return 1
@@ -262,15 +274,10 @@ def _run(args: argparse.Namespace) -> int:
         token = token_from_env(args.token_env)
 
         def verify_identities() -> None:
-            for delay in (*IDENTITY_CHECK_RETRY_DELAYS, None):
-                try:
-                    latest = list(provider.fetch(netuids=args.netuid))
-                    break
-                except Exception as exc:
-                    if delay is None:
-                        raise RuntimeError("could not verify identities before publication") from exc
-                    print(f"identity check failed, retrying in {delay}s: {exc}", file=sys.stderr)
-                    time.sleep(delay)
+            try:
+                latest = read_identities(IDENTITY_CHECK_RETRY_DELAYS)
+            except Exception as exc:
+                raise RuntimeError("could not verify identities before publication") from exc
             if {identity_epoch(r) for r in latest} != {identity_epoch(r) for r in records}:
                 write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
                     "status": "failed", "reason": "identity changed during crawl", "identity_changed": True,

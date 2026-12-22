@@ -569,6 +569,13 @@ def test_identity_check_survives_a_brief_outage(run, monkeypatch):
     assert assert_snapshot(run.output, run.lines) != old
 
 
+@pytest.mark.parametrize(("args", "code", "waited"), [(["--verify-identities"], 0, [5, 15]), ([], 1, [])])
+def test_only_a_scheduled_crawl_waits_out_an_outage_at_its_start(run, monkeypatch, args, code, waited):
+    _, delays = flaky_fetch(monkeypatch, lambda n: n <= 2)
+    assert run.invoke(*args) == code
+    assert delays == waited
+
+
 @pytest.mark.parametrize("known_baseline", [True, False])
 @pytest.mark.parametrize("first_failure", [1, 2])
 def test_chain_outage_keeps_the_verified_ranking(run, monkeypatch, tmp_path, known_baseline, first_failure):
@@ -1113,6 +1120,18 @@ def test_restart_without_an_immediate_run_still_restores_an_interrupted_publicat
     assert_snapshot(run.output, run.lines)
 
 
+@pytest.mark.parametrize("down_until", [0, 3 * HOUR])
+def test_restart_without_an_immediate_run_notices_a_changed_registration(run, monkeypatch, tmp_path, down_until):
+    # The registration changed while the scheduler was stopped, so both polls already see the new one.
+    assert run.invoke() == 0
+    replacement = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+    crawls = schedule(
+        run, monkeypatch, tmp_path, lambda now: now >= down_until, 20 * HOUR, run_on_start=False, rows=replacement
+    )
+    assert [(crawl[0], *crawl[2:]) for crawl in crawls] == [(max(900, down_until), 0, 200)]
+    assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
+
+
 @pytest.mark.parametrize("known_baseline", [True, False])
 @pytest.mark.parametrize("long_outage", [True, False])
 def test_scheduler_restores_an_interrupted_publication_soon_after_an_outage(
@@ -1126,12 +1145,15 @@ def test_scheduler_restores_an_interrupted_publication_soon_after_an_outage(
         reads.append(now)
         if known_baseline and len(reads) == 1:
             return True
-        # The last read of a short outage is the CLI's own. The scheduler's poll right after it succeeds.
-        return now >= 3 * HOUR if long_outage else len(reads) > (2 if known_baseline else 3)
+        # A short outage ends after the CLI's last retry. The scheduler's poll right after it succeeds.
+        failed_reads = len(cli.IDENTITY_CHECK_RETRY_DELAYS) + (2 if known_baseline else 3)
+        return now >= 3 * HOUR if long_outage else len(reads) > failed_reads
 
     crawls = schedule(run, monkeypatch, tmp_path, reachable, 12 * HOUR)
     assert [crawl[2:] for crawl in crawls] == [(1, 503), (0, 200)]
-    assert crawls[1][0] == (3 * HOUR + 1 if long_outage else 901)
+    crawl_ended = 1 + sum(cli.IDENTITY_CHECK_RETRY_DELAYS)
+    polls = range(crawl_ended + 900, 4 * HOUR, 900)
+    assert crawls[1][0] == next(now for now in polls if now >= 3 * HOUR or not long_outage)
     assert "Retaining the verified snapshot" not in caplog.text
     assert_snapshot(run.output, run.lines)
 

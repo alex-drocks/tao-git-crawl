@@ -22,6 +22,11 @@ Move entries into a dated version section when cutting the next tag.
   including its regular crawls.
 - Retry at every identity poll when a full disk prevents hiding a ranking whose registration changed.
 - Crawl again soon after a crawl process is killed, for example when the machine runs out of memory.
+- Keep the scheduler and its crawls running when the crawl log cannot be written, for example on a full disk. The
+  crawl output then goes to the scheduler's own output.
+- Notice a registration that changed while the scheduler was stopped, with `TAO_CRAWL_RUN_ON_START=false`. The old
+  ranking stayed visible until the next scheduled crawl.
+- Wait out a brief chain outage at the start of a scheduled crawl, as already done before publication.
 
 ## [2.6.0] - 2026-12-22
 

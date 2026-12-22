@@ -34,10 +34,11 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum, auto
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TextIO
 
 from .atomic_io import write_json_atomic
 from .cli import EXIT_SUBNET_FAILURES
@@ -144,22 +145,37 @@ def run_crawl(log_dir: Path) -> int:
     logger.info("Starting crawl run — log: %s", log_file)
     logger.info("Command: %s", " ".join(cmd))
 
-    log_dir.mkdir(parents=True, exist_ok=True)
-    with log_file.open("w", encoding="utf-8") as fh:
-        fh.write(f"# crawl run started at {datetime.now(UTC).isoformat()}\n")
-        fh.write(f"# command: {' '.join(cmd)}\n")
-        fh.flush()
-        result = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT)
-        fh.write(f"# exit code: {result.returncode}\n")
+    header = f"# crawl run started at {datetime.now(UTC).isoformat()}\n# command: {' '.join(cmd)}\n"
+    log = _open_crawl_log(log_file, header)
+    try:
+        # Without a log file, the output goes to the scheduler's own.
+        returncode = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+    except OSError as exc:
+        logger.error("Could not start the crawl: %s", exc)
+        returncode = 1
+    if log is not None:
+        with suppress(OSError), log:
+            log.write(f"# exit code: {returncode}\n")
 
-    if result.returncode == 0:
+    if returncode == 0:
         logger.info("Crawl run completed successfully — log: %s", log_file)
-    elif result.returncode == EXIT_SUBNET_FAILURES:
+    elif returncode == EXIT_SUBNET_FAILURES:
         logger.warning("Crawl run completed with per-subnet failures — log: %s", log_file)
     else:
-        logger.error("Crawl run failed with exit code %d — log: %s", result.returncode, log_file)
+        logger.error("Crawl run failed with exit code %d — log: %s", returncode, log_file)
 
-    return result.returncode
+    return returncode
+
+
+def _open_crawl_log(log_file: Path, header: str) -> TextIO | None:
+    """A log that cannot be written, e.g. on a full disk, must not stop the scheduler or its crawls."""
+    try:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.write_text(header, encoding="utf-8")
+        return log_file.open("a", encoding="utf-8")
+    except OSError as exc:
+        logger.error("Could not write the crawl log, so the crawl output follows here: %s", exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -509,8 +525,10 @@ def main() -> int:  # noqa: D401
         run_on_start,
     )
 
+    # Without an immediate crawl, the first poll must be compared with the published
+    # ranking: a registration may have changed while the scheduler was stopped.
     identity_fingerprint = (
-        _fetch_live_identity_fingerprint_safely() if identity_check_interval > 0 else None
+        _fetch_live_identity_fingerprint_safely() if identity_check_interval > 0 and run_on_start else None
     )
 
     # A previous process may have left its ranking hidden.

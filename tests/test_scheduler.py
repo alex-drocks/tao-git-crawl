@@ -1,7 +1,9 @@
 import json
 import os
 import subprocess
+import sys
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -167,6 +169,41 @@ class TestRunCrawl:
         exit_code = run_crawl(log_dir)
 
         assert exit_code == 1
+
+    @pytest.mark.parametrize("fault", ["directory", "header"])
+    def test_unwritable_log_does_not_stop_the_crawl(self, tmp_path, monkeypatch, capfd, caplog, fault):
+        def disk_full(*args, **kwargs):
+            raise OSError("no space left on device")
+
+        monkeypatch.setattr(Path, {"directory": "mkdir", "header": "write_text"}[fault], disk_full)
+        script = "import sys; print('output'); print('error', file=sys.stderr); sys.exit(3)"
+        monkeypatch.setattr("tao_git_crawl.scheduler.build_crawl_command", lambda: [sys.executable, "-c", script])
+
+        assert run_crawl(tmp_path / "logs") == 3
+        assert sorted(capfd.readouterr().out.split()) == ["error", "output"]
+        assert "no space left on device" in caplog.text
+
+    def test_log_filling_the_disk_keeps_the_exit_code(self, tmp_path, monkeypatch):
+        class FullLog:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                raise OSError("no space left on device")
+
+            def write(self, text):
+                raise OSError("no space left on device")
+
+        monkeypatch.setattr("tao_git_crawl.scheduler._open_crawl_log", lambda *args: FullLog())
+        monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+        assert run_crawl(tmp_path) == 0
+
+    def test_crawl_that_cannot_start_counts_as_failed(self, tmp_path, monkeypatch):
+        def out_of_memory(*args, **kwargs):
+            raise OSError("cannot allocate memory")
+
+        monkeypatch.setattr(subprocess, "run", out_of_memory)
+        assert run_crawl(tmp_path) == 1
 
 
 class TestIdentityChangeDetection:

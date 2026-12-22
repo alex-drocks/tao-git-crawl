@@ -128,8 +128,8 @@ without operator recovery or a successful subsequent crawl.
 
 A refresh writes new data under `.pending-crawl/` on the output volume. Allow space for the previous and next
 crawl. The CLI locks the output directory against concurrent writers. The default scheduler rechecks live identities
-before publication and retries detected changes. If the chain is unreachable, it retries the check for about two
-minutes, then discards the new crawl and keeps the previous verified ranking. Publication keeps the sentinel in
+before publication and retries detected changes. If the chain is unreachable at the start or the end of a crawl, it
+retries for about two minutes, then discards the new crawl and keeps the previous verified ranking. Publication keeps the sentinel in
 place while swapping the subnet tree, replacing the aggregate and marking the report complete. After an interrupted
 swap, the next crawl checks the recovered registrations before making scores available again. If storage errors
 prevent verification, the scheduler keeps the files and retries the comparison on a later poll.
@@ -137,7 +137,8 @@ prevent verification, the scheduler keeps the files and retries the comparison o
 After a failed crawl, the scheduler tries again at the next successful identity poll if the chain was unreachable
 afterwards, if registration reconciliation or publication was interrupted, or if the crawl process was killed, for
 example when the machine ran out of memory. Interruptions of reconciliation or publication are also found at startup,
-even with `TAO_CRAWL_RUN_ON_START=false`. A chain endpoint that stops answering for 30 seconds counts as unreachable.
+even with `TAO_CRAWL_RUN_ON_START=false`, and the first poll then compares live registrations with the published
+ranking. A chain endpoint that stops answering for 30 seconds counts as unreachable.
 
 If the scheduler cannot read the sentinel, it preserves any existing transaction and can still create a missing guard.
 If it cannot hide a ranking whose registration changed, for example because the disk is full, it logs an error and
@@ -440,7 +441,7 @@ python -m compileall -q tao_git_crawl
 python -m build
 ```
 
-The Docker API end-to-end test is opt-in because it builds and starts a real container service:
+The Docker API end-to-end test builds and starts a real container service. CI runs it; locally it is opt-in:
 
 ```bash
 TAO_GIT_CRAWL_DOCKER_E2E=1 python -m pytest tests/test_docker_e2e.py -q
