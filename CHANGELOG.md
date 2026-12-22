@@ -10,6 +10,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Use this section for changes that have merged but have not been released yet.
 Move entries into a dated version section when cutting the next tag.
 
+### Fixed
+
+- Crawl again soon after a chain outage ends instead of waiting for the next normal interval, which left the ranking
+  stale or missing for up to 24 hours. Repeated early crawls back off from 30 minutes up to the normal interval.
+- Recover soon from a publication that was interrupted or could not save its final report. The ranking was hidden with
+  `503` until the next scheduled crawl. It still stays hidden until its registrations are checked.
+
 ## [2.6.0] - 2026-12-22
 
 ### Added

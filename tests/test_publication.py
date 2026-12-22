@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from git_crawl.github import RepoInfo
 
-from tao_git_crawl import api, cli, crawler, scheduler, scoring
+from tao_git_crawl import api, cli, crawler, publication, scheduler, scoring
 from tao_git_crawl.credit import Window
 from tao_git_crawl.providers import JsonSubnetIdentityProvider
 from tao_git_crawl.publication import recover_publication
@@ -458,7 +458,7 @@ def test_scheduler_checks_published_identity_even_if_both_polls_match(run, monke
         return code
 
     monkeypatch.setattr(scheduler, "run_crawl", crawl)
-    assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (3, current)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (3, current, False)
     assert attempts == [3, 3]
     assert scheduler._matches_snapshot(run.output, current)
     assert_failed_row(run.output, 2, "offline failure")
@@ -581,7 +581,7 @@ def test_chain_outage_keeps_the_verified_ranking(run, monkeypatch, tmp_path, kno
     flaky_fetch(monkeypatch, lambda n: n >= first_failure)
     run.lines[1] = 700
     baseline = current if known_baseline else None
-    assert scheduler._run_crawl_with_identity_guard(tmp_path, baseline) == (1, baseline)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, baseline) == (1, baseline, True)
     assert not (run.output / "identity-reconciliation.json").exists()
     assert assert_snapshot(run.output, {1: 3, 2: 30}) == old
 
@@ -778,14 +778,14 @@ def test_guard_retries_when_only_the_crawl_saw_a_change(run, monkeypatch, tmp_pa
     current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
     polls = current if chain_reachable else None
     result, attempts = guard(run, monkeypatch, tmp_path, polls, [OTHER_ROWS, ROWS])
-    assert attempts == [1, 0] and result == (0, current)
+    assert attempts == [1, 0] and result == (0, current, False)
     assert_snapshot(run.output, run.lines)
 
 
 def test_guard_bounds_retries_when_every_crawl_sees_a_change(run, monkeypatch, tmp_path):
     current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
     result, attempts = guard(run, monkeypatch, tmp_path, current, [OTHER_ROWS])
-    assert attempts == [1, 1, 1] and result == (1, current)
+    assert attempts == [1, 1, 1] and result == (1, current, False)
     get(run.output, "/api/scores", 503)
     # The final marker must not make a later unrelated failure look like a change.
     assert not scheduler._crawl_detected_identity_change(run.output)
@@ -800,7 +800,7 @@ def test_outage_after_publishing_other_identities_is_settled_by_the_next_poll(
     published = scheduler._identity_fingerprint(list(map_rows(run, OTHER_ROWS)))
     monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: run.invoke("--verify-identities", rows=OTHER_ROWS))
     monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: None)
-    assert scheduler._run_crawl_with_identity_guard(tmp_path, previous) == (0, None)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, previous) == (0, None, False)
     live = published if settles_on == "published" else previous
     clock = [0]
     monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock[0])
@@ -924,8 +924,8 @@ def test_guard_preserves_ranking_after_exhausting_read_retries(run, monkeypatch,
     monkeypatch.setattr(scheduler, "run_crawl", crawl)
     with monkeypatch.context() as patch:
         patch.setattr(Path, "read_text", flaky)
-        code, baseline = scheduler._run_crawl_with_identity_guard(tmp_path, current)
-    assert code == 1 and failures == scheduler.SNAPSHOT_READ_ATTEMPTS
+        code, baseline, owed = scheduler._run_crawl_with_identity_guard(tmp_path, current)
+    assert code == 1 and not owed and failures == scheduler.SNAPSHOT_READ_ATTEMPTS
     assert baseline == (current if phase == "before" else None)
     assert assert_snapshot(run.output, run.lines) == old
 
@@ -971,3 +971,130 @@ def test_live_restart_keeps_recovered_tree_hidden_until_identity_reconciliation(
     assert scheduler._run_crawl_with_identity_guard(tmp_path, current)[0] == 0
     assert observed[-1] == 200 and set(observed[:-1]) == {503}
     assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
+
+
+def schedule(run, monkeypatch, tmp_path, reachable, until):
+    """Run the real scheduler loop and CLI on a fake clock. Each subnet takes 10 minutes to crawl.
+
+    Return the time each crawl started and ended, and the API status after it.
+    """
+    clock, crawls = [0], []
+    fetch = JsonSubnetIdentityProvider.fetch
+
+    def advance(seconds):
+        clock[0] += seconds
+        if clock[0] > until:
+            raise KeyboardInterrupt
+
+    def fetch_live(self, netuids=None):
+        if not reachable(clock[0]):
+            raise ConnectionError("rpc down")
+        return fetch(self, netuids)
+
+    def crawl(log_dir):
+        started = clock[0]
+        advance(1)
+        code = run.invoke("--verify-identities")
+        crawls.append((started, clock[0], code, api.handle_api_request(run.output, "/api/scores").status))
+        return code
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fake-token")
+    monkeypatch.setenv("TAO_CRAWL_LOG_DIR", str(tmp_path / "logs"))
+    for name in ("INTERVAL_SECONDS", "IDENTITY_CHECK_SECONDS", "RUN_ON_START"):
+        monkeypatch.delenv(f"TAO_CRAWL_{name}", raising=False)
+    run.fixture.write_text(json.dumps(ROWS))
+    run.watch = lambda n: advance(600)
+    monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(scheduler.time, "sleep", advance)
+    monkeypatch.setattr(JsonSubnetIdentityProvider, "fetch", fetch_live)
+    monkeypatch.setattr(
+        scheduler,
+        "_fetch_live_identity_fingerprint",
+        lambda: scheduler._identity_fingerprint(list(JsonSubnetIdentityProvider(run.fixture).fetch())),
+    )
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    with pytest.raises(KeyboardInterrupt):
+        scheduler.main()
+    return crawls
+
+
+HOUR = 3600
+
+
+@pytest.mark.parametrize("cold", [True, False])
+@pytest.mark.parametrize("down_from", [0, 1, 300], ids=["before_start", "before_crawl", "during_crawl"])
+def test_scheduler_recrawls_soon_after_a_chain_outage(run, monkeypatch, tmp_path, cold, down_from):
+    if not cold:
+        assert run.invoke() == 0
+        run.lines[1] = 700
+    crawls = schedule(run, monkeypatch, tmp_path, lambda now: not down_from <= now < 3 * HOUR, 30 * HOUR)
+    failed, recovered, regular = crawls
+    assert failed[2:] == (1, 503 if cold else 200)
+    assert 3 * HOUR <= recovered[0] <= 3 * HOUR + 900
+    assert recovered[2:] == (0, 200)
+    assert_snapshot(run.output, run.lines)
+    # The normal interval applies again once a crawl has succeeded.
+    assert regular[0] == recovered[1] + 24 * HOUR
+
+
+@pytest.mark.parametrize("full_disk_crawls", [1, 3])
+def test_scheduler_recrawls_soon_when_the_final_report_cannot_be_saved(
+    run, monkeypatch, tmp_path, caplog, full_disk_crawls
+):
+    assert run.invoke() == 0
+    run.lines[1] = 700
+    write, invoke_cli, runs = crawler.write_json_atomic, run.invoke, []
+
+    def invoke(*args, **kwargs):
+        runs.append(1)
+        return invoke_cli(*args, **kwargs)
+
+    def full_disk(path, payload):
+        if path == run.output / "crawl-report.json" and payload["complete"] and len(runs) <= full_disk_crawls:
+            raise OSError("no space left on device")
+        write(path, payload)
+
+    run.invoke = invoke
+    monkeypatch.setattr(crawler, "write_json_atomic", full_disk)
+    monkeypatch.setattr(publication, "write_json_atomic", full_disk)
+    crawls = schedule(run, monkeypatch, tmp_path, lambda now: True, 12 * HOUR)
+    assert [crawl[2:] for crawl in crawls] == [(1, 503)] * full_disk_crawls + [(0, 200)]
+    gaps = [after[0] - before[1] for before, after in zip(crawls, crawls[1:], strict=False)]
+    assert gaps == [900, 1800, 3600][:full_disk_crawls]
+    assert "Retaining the verified snapshot" not in caplog.text
+    assert_snapshot(run.output, run.lines)
+
+
+@pytest.mark.parametrize("known_baseline", [True, False])
+@pytest.mark.parametrize("long_outage", [True, False])
+def test_scheduler_restores_an_interrupted_publication_soon_after_an_outage(
+    run, monkeypatch, tmp_path, caplog, known_baseline, long_outage
+):
+    assert run.invoke() == 0
+    unlink = Path.unlink
+
+    def killed(self, *args, **kwargs):
+        if self == run.output / "identity-reconciliation.json":
+            raise KeyboardInterrupt
+        return unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", killed)
+        with pytest.raises(KeyboardInterrupt):
+            run.invoke()
+    get(run.output, "/api/scores", 503)
+
+    reads = []
+
+    def reachable(now):
+        reads.append(now)
+        if known_baseline and len(reads) == 1:
+            return True
+        # The last read of a short outage is the CLI's own. The scheduler's poll right after it succeeds.
+        return now >= 3 * HOUR if long_outage else len(reads) > (2 if known_baseline else 3)
+
+    crawls = schedule(run, monkeypatch, tmp_path, reachable, 12 * HOUR)
+    assert [crawl[2:] for crawl in crawls] == [(1, 503), (0, 200)]
+    assert crawls[1][0] == (3 * HOUR + 1 if long_outage else 901)
+    assert "Retaining the verified snapshot" not in caplog.text
+    assert_snapshot(run.output, run.lines)

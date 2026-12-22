@@ -240,9 +240,9 @@ class TestIdentityChangeDetection:
             lambda: next(fingerprints),
         )
 
-        exit_code, observed = _run_crawl_with_identity_guard(tmp_path, baseline)
+        exit_code, observed, owed = _run_crawl_with_identity_guard(tmp_path, baseline)
 
-        assert exit_code == 0
+        assert exit_code == 0 and not owed
         assert crawl_calls == [tmp_path, tmp_path]
         assert observed == replacement
 
@@ -268,9 +268,9 @@ class TestIdentityChangeDetection:
             lambda: next(fingerprints),
         )
 
-        exit_code, observed = _run_crawl_with_identity_guard(tmp_path, baseline)
+        exit_code, observed, owed = _run_crawl_with_identity_guard(tmp_path, baseline)
 
-        assert exit_code == 1
+        assert exit_code == 1 and not owed
         assert observed == replacement_3
         assert crawl_calls == [tmp_path, tmp_path, tmp_path]
         sentinel = json.loads(
@@ -295,9 +295,9 @@ class TestIdentityChangeDetection:
             lambda: fingerprint,
         )
 
-        exit_code, observed = _run_crawl_with_identity_guard(tmp_path, fingerprint)
+        exit_code, observed, owed = _run_crawl_with_identity_guard(tmp_path, fingerprint)
 
-        assert exit_code == failed_exit_code
+        assert exit_code == failed_exit_code and not owed
         assert observed == fingerprint
         sentinel = json.loads(
             (output_dir / "identity-reconciliation.json").read_text(encoding="utf-8")
@@ -319,9 +319,9 @@ class TestIdentityChangeDetection:
             lambda: fingerprint,
         )
 
-        exit_code, observed = _run_crawl_with_identity_guard(tmp_path, fingerprint)
+        exit_code, observed, owed = _run_crawl_with_identity_guard(tmp_path, fingerprint)
 
-        assert exit_code == EXIT_SUBNET_FAILURES
+        assert exit_code == EXIT_SUBNET_FAILURES and not owed
         assert observed == fingerprint
         assert crawl_calls == [tmp_path]
         assert not (output_dir / "identity-reconciliation.json").exists()
@@ -339,9 +339,9 @@ class TestIdentityChangeDetection:
             lambda: next(fingerprints),
         )
 
-        exit_code, observed = _run_crawl_with_identity_guard(tmp_path, baseline)
+        exit_code, observed, owed = _run_crawl_with_identity_guard(tmp_path, baseline)
 
-        assert exit_code == 0
+        assert exit_code == 0 and not owed
         assert observed == replacement
         assert not (output_dir / "identity-reconciliation.json").exists()
 
@@ -433,3 +433,76 @@ class TestSchedulerMain:
             main()
 
         assert len(calls) == 0
+
+    @pytest.mark.parametrize(
+        ("crawls", "identity_check", "expected_gaps"),
+        [
+            # A chain that fails during every crawl but answers in between must not cause a crawl per poll.
+            pytest.param(
+                [(1, False)] * 10,
+                900,
+                [900, 1800, 3600, 7200, 14400, 28800, 57600, 86400, 86400],
+                id="flapping_chain_backs_off",
+            ),
+            pytest.param(
+                [(1, False)] * 3 + [(0, True)] + [(1, False)] * 2,
+                900,
+                [900, 1800, 3600, 86400, 900],
+                id="success_resets_the_backoff",
+            ),
+            pytest.param([(1, False)] * 4, 10, [10, 1800, 3600], id="fast_polling_does_not_shorten_the_backoff"),
+            pytest.param([(1, True)] * 3, 900, [86400, 86400], id="failure_with_reachable_chain"),
+            pytest.param([(0, False)] * 3, 900, [86400, 86400], id="success_before_an_outage"),
+            pytest.param([(1, False)] * 3, 0, [86400, 86400], id="polling_disabled"),
+        ],
+    )
+    def test_time_between_crawls(self, monkeypatch, tmp_path, crawls, identity_check, expected_gaps):
+        gaps = self._gaps(monkeypatch, tmp_path, crawls, identity_check, lambda elapsed: True)
+        assert gaps == expected_gaps
+
+    def test_scheduled_crawls_during_a_long_outage_do_not_delay_the_recovery(self, monkeypatch, tmp_path):
+        # The chain stays down for more than three days, then returns an hour after the last scheduled crawl.
+        gaps = self._gaps(
+            monkeypatch, tmp_path, [(1, False)] * 4 + [(0, True)], 900, lambda elapsed: elapsed >= 3 * 86400 + 3600
+        )
+        assert gaps == [86400, 86400, 86400, 3600]
+
+    @staticmethod
+    def _gaps(monkeypatch, tmp_path, crawls, identity_check, reachable_while_idle):
+        """Run main with (exit code, chain reachable right after) per crawl. Return the idle time between crawls."""
+        from tao_git_crawl import scheduler
+
+        fingerprint = ((80, 7000000, "Current", ("acme/current", "", "", "", "")),)
+        clock, starts = [0], []
+        just_crawled = [False]
+
+        def sleep(seconds):
+            just_crawled[0] = False
+            clock[0] += seconds
+
+        def fetch():
+            up = crawls[len(starts) - 1][1] if just_crawled[0] else reachable_while_idle(clock[0])
+            if not up:
+                raise ConnectionError("rpc down")
+            return fingerprint
+
+        def crawl(log_dir):
+            starts.append(clock[0])
+            just_crawled[0] = True
+            if len(starts) == len(crawls):
+                raise KeyboardInterrupt("stop the loop")
+            return crawls[len(starts) - 1][0]
+
+        monkeypatch.setenv("GITHUB_TOKEN", "fake-token")
+        monkeypatch.setenv("TAO_CRAWL_RUN_ON_START", "true")
+        monkeypatch.setenv("TAO_CRAWL_INTERVAL_SECONDS", "86400")
+        monkeypatch.setenv("TAO_CRAWL_IDENTITY_CHECK_SECONDS", str(identity_check))
+        monkeypatch.setenv("TAO_CRAWL_OUTPUT_DIR", str(tmp_path / "output"))
+        monkeypatch.setenv("TAO_CRAWL_LOG_DIR", str(tmp_path / "logs"))
+        monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(scheduler.time, "sleep", sleep)
+        monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint", fetch)
+        monkeypatch.setattr(scheduler, "run_crawl", crawl)
+        with pytest.raises(KeyboardInterrupt):
+            scheduler.main()
+        return [after - before for before, after in zip(starts, starts[1:], strict=False)]

@@ -68,7 +68,7 @@ Docker Compose environment:
 | -------- | ------- | ----------- |
 | `GITHUB_TOKEN` | required | GitHub personal access token |
 | `TAO_CRAWL_INTERVAL_SECONDS` | `86400` | Seconds between crawl runs |
-| `TAO_CRAWL_IDENTITY_CHECK_SECONDS` | `900` | Poll interval for live identity changes; `0` disables early reconciliation |
+| `TAO_CRAWL_IDENTITY_CHECK_SECONDS` | `900` | Poll interval for live identity changes; `0` disables all early crawls |
 | `TAO_CRAWL_NETWORK` | `finney` | Bittensor network preset |
 | `TAO_CRAWL_OUTPUT_DIR` | `/data/output` | Fixed Compose container path for crawl output |
 | `TAO_CRAWL_CACHE_DIR` | `/data/cache` | Fixed Compose container path for the bare git mirror cache |
@@ -133,6 +133,12 @@ minutes, then discards the new crawl and keeps the previous verified ranking. Pu
 place while swapping the subnet tree, replacing the aggregate and marking the report complete. After an interrupted
 swap, the next crawl checks the recovered registrations before making scores available again. If storage errors
 prevent verification, the scheduler keeps the files and retries the comparison on a later poll.
+
+The scheduler does not wait for the next normal interval when a crawl fails and the chain is unreachable afterwards, or
+when a failed crawl leaves an interrupted publication that hides the ranking. It crawls again at the next successful
+identity poll, even if no identity changed. If that early crawl fails the same way, the next one waits at least 30
+minutes, then twice as long each time, and never longer than the normal interval. A successful crawl resets the wait.
+Other failures keep the normal interval, and `TAO_CRAWL_IDENTITY_CHECK_SECONDS=0` disables these early crawls.
 
 When every subnet has a final outcome, a run with both successes and explicit subnet failures publishes the
 full ranking and exits with code `3`. A persistently failing subnet can therefore stay at zero while healthy
