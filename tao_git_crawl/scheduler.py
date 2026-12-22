@@ -218,15 +218,19 @@ def _wait_for_crawl_trigger(
         if latest is None:
             # Nothing to compare with after an outage except the retained ranking.
             output = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
-            if (output / "subnet-scores.json").exists() and not _matches_snapshot(output, current):
-                return True, current
+            if (output / "subnet-scores.json").exists():
+                matches = _matches_snapshot(output, current)
+                if matches is None:
+                    continue  # Compare with the ranking again on the next poll.
+                if not matches:
+                    return True, current
         elif current != latest:
             return True, current
         latest = current
 
 
-def _matches_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> bool:
-    """Compare the verified ranking with live identities, or only with its own bindings if there are none."""
+def _matches_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> bool | None:
+    """Return None if storage errors prevent deciding whether the ranking matches."""
     for attempt in range(1, SNAPSHOT_READ_ATTEMPTS + 1):
         try:
             return _verify_snapshot(output, fingerprint)
@@ -234,7 +238,7 @@ def _matches_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> 
             logger.warning("Could not read the published ranking: %s", exc)
             if attempt < SNAPSHOT_READ_ATTEMPTS:
                 time.sleep(1)
-    return False
+    return None
 
 
 def _verify_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> bool:
@@ -273,7 +277,11 @@ def _run_crawl_with_identity_guard(
     after = before
     output = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
     for attempt in range(1, MAX_IDENTITY_GUARD_RUNS + 1):
-        if before is not None and (output / "subnet-scores.json").exists() and not _matches_snapshot(output, before):
+        if (
+            before is not None
+            and (output / "subnet-scores.json").exists()
+            and _matches_snapshot(output, before) is False
+        ):
             _write_identity_guard_failure("published population or identity changed")
         exit_code = run_crawl(log_dir)
         observed_after = _fetch_live_identity_fingerprint_safely()
@@ -289,9 +297,13 @@ def _run_crawl_with_identity_guard(
             observed_after is not None
             and (
                 (before is not None and observed_after != before)
-                or (exit_code in COMPLETED_CRAWL_EXIT_CODES and published and not verified)
+                or (exit_code in COMPLETED_CRAWL_EXIT_CODES and published and verified is False)
             )
         )
+        if not changed and verified is None:
+            # Do not retire the ranking or adopt an unverified baseline.
+            # The next live poll must compare against the files again.
+            return exit_code, None
         if not changed and exit_code not in COMPLETED_CRAWL_EXIT_CODES:
             if verified:
                 logger.warning(
@@ -311,7 +323,7 @@ def _run_crawl_with_identity_guard(
             # poll. Without a poll to settle it, compare the next one with the ranking.
             unsettled = observed_after is None and published and not verified
             return exit_code, None if unsettled else known
-        if detected or (published and not verified):
+        if detected or (published and verified is False):
             _write_identity_guard_failure("subnet identity changed during crawl")
         after = known
         if attempt < MAX_IDENTITY_GUARD_RUNS:

@@ -393,6 +393,7 @@ def crawl_resolved_subnets(
         # even if the failure happened on the last target.
         if report.pending or (failed and (fail_fast or not succeeded)):
             report.status = "failed"
+            publish_progress()
         else:
             report.status = "publishing"
             publish_progress()
@@ -406,17 +407,20 @@ def crawl_resolved_subnets(
             _retry_write(lambda: write_score_outputs(document, stage))
             if verify_identities is not None:
                 verify_identities()
-            promote(output_path, stage, report.run_id)
-            report.succeeded = [
-                replace(
-                    item,
-                    output_dir=output_path / item.output_dir.relative_to(stage),
-                    written_files=tuple(output_path / path.relative_to(stage) for path in item.written_files),
-                )
-                for item in succeeded
-            ]
-            report.status = "complete"
-        publish_progress()
+
+            def complete_report() -> None:
+                report.succeeded = [
+                    replace(
+                        item,
+                        output_dir=output_path / item.output_dir.relative_to(stage),
+                        written_files=tuple(output_path / path.relative_to(stage) for path in item.written_files),
+                    )
+                    for item in succeeded
+                ]
+                report.status = "complete"
+                publish_progress()
+
+            promote(output_path, stage, report.run_id, on_commit=complete_report)
         try:
             _finalize_deferred_states(deferred_states, state_db, published=report.status == "complete")
         except Exception as exc:

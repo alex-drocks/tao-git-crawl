@@ -226,8 +226,6 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.command == "crawl":
         full_snapshot = args.netuid is None and args.from_json is None
-        if full_snapshot:
-            recover_publication(args.output_dir)
         try:
             config = _resolver_config_from_args(args)
         except ResolverConfigError as exc:
@@ -241,14 +239,15 @@ def _run(args: argparse.Namespace) -> int:
             return 1
         if not full_snapshot:
             _check_crawl_scope(args.output_dir, {record.netuid for record in records})
-            recover_publication(args.output_dir)
         try:
             if not records:
                 raise ValueError("empty subnet identity snapshot")
+            recovered = recover_publication(args.output_dir, keep_guard=True)
             identity_events = reconcile_identity_epochs(
                 records,
                 args.output_dir,
                 full_snapshot=full_snapshot,
+                recovered_publication=recovered,
             )
         except Exception as exc:  # noqa: BLE001 - stale live output must not be silently retained
             print(f"failed to reconcile subnet identity epochs: {exc}", file=sys.stderr)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -111,15 +111,15 @@ def verify_scores(output: Path) -> dict | None:
         return None
 
 
-def recover_publication(output: Path) -> None:
-    """Recover an interrupted directory swap before reconciling a new set of epochs."""
+def recover_publication(output: Path, *, keep_guard: bool = False) -> bool:
+    """Restore a whole generation and optionally leave its guard for identity reconciliation."""
     sentinel = output / IDENTITY_RECONCILIATION_FILENAME
     previous = output / PREVIOUS_SUBNETS_DIRNAME
     if not sentinel.exists():
-        return
+        return False
     marker = json.loads(sentinel.read_text(encoding="utf-8"))
     if marker.get("status") != "publishing":
-        return
+        return False
     scores = output / "subnet-scores.json"
     committed = scores.exists() and json.loads(scores.read_text(encoding="utf-8")).get("run_id") == marker["run_id"]
     if not committed and previous.exists():
@@ -128,7 +128,9 @@ def recover_publication(output: Path) -> None:
         previous.rename(output / "subnets")
     if committed:
         _complete_report(output, marker["run_id"])
-    sentinel.unlink()
+    if not keep_guard:
+        sentinel.unlink()
+    return True
 
 
 def _complete_report(output: Path, run_id: str) -> None:
@@ -151,7 +153,7 @@ def _complete_report(output: Path, run_id: str) -> None:
     write_json_atomic(path, {**report, "status": "complete", "complete": True})
 
 
-def promote(output: Path, stage: Path, run_id: str) -> None:
+def promote(output: Path, stage: Path, run_id: str, *, on_commit: Callable[[], None]) -> None:
     """Keep the old aggregate until the entire replacement tree is ready, then commit it last."""
     live = output / "subnets"
     previous = output / PREVIOUS_SUBNETS_DIRNAME
@@ -191,6 +193,9 @@ def promote(output: Path, stage: Path, run_id: str) -> None:
             if attempt:
                 raise
         else:
+            # Once the aggregate is committed, never retry the swap. A crash
+            # during the report write leaves the sentinel for recovery.
+            on_commit()
             sentinel.unlink()
             break
     if previous.exists():

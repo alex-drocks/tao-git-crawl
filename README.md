@@ -129,8 +129,10 @@ without operator recovery or a successful subsequent crawl.
 A refresh writes new data under `.pending-crawl/` on the output volume. Allow space for the previous and next
 crawl. The CLI locks the output directory against concurrent writers. The default scheduler rechecks live identities
 before publication and retries detected changes. If the chain is unreachable, it retries the check for about two
-minutes, then discards the new crawl and keeps the previous verified ranking. Publication briefly uses the same sentinel while swapping the
-subnet tree and replacing the aggregate last. The next crawl recovers an interrupted swap.
+minutes, then discards the new crawl and keeps the previous verified ranking. Publication keeps the sentinel in
+place while swapping the subnet tree, replacing the aggregate and marking the report complete. After an interrupted
+swap, the next crawl checks the recovered registrations before making scores available again. If storage errors
+prevent verification, the scheduler keeps the files and retries the comparison on a later poll.
 
 When every subnet has a final outcome, a run with both successes and explicit subnet failures publishes the
 full ranking and exits with code `3`. A persistently failing subnet can therefore stay at zero while healthy

@@ -596,7 +596,8 @@ def test_chain_outage_does_not_restore_a_ranking_known_to_be_outdated(run, monke
 
 
 @pytest.mark.parametrize("changed", [True, False])
-def test_first_poll_after_outage_is_compared_with_the_retained_ranking(run, monkeypatch, changed):
+@pytest.mark.parametrize("first_read_unknown", [True, False])
+def test_first_poll_after_outage_is_compared_with_the_retained_ranking(run, monkeypatch, changed, first_read_unknown):
     assert run.invoke() == 0
     current = scheduler._identity_fingerprint(list(JsonSubnetIdentityProvider(run.fixture).fetch()))
     if changed:
@@ -605,8 +606,12 @@ def test_first_poll_after_outage_is_compared_with_the_retained_ranking(run, monk
     monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(scheduler.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    if first_read_unknown:
+        matches = scheduler._matches_snapshot
+        monkeypatch.setattr(scheduler, "_matches_snapshot", lambda *args: None if clock[0] == 900 else matches(*args))
     assert scheduler._wait_for_crawl_trigger(3600, 900, None) == (changed, current)
-    assert clock[0] == (900 if changed else 3600)
+    first_readable_poll = 1800 if first_read_unknown else 900
+    assert clock[0] == (first_readable_poll if changed else 3600)
 
 
 def test_scoped_crawl_cannot_publish_while_the_full_ranking_is_withheld(run, capsys):
@@ -829,10 +834,104 @@ def test_transient_read_error_never_discards_the_verified_ranking(run, monkeypat
     assert assert_snapshot(run.output, run.lines) == old
 
 
-def test_recovery_reports_a_committed_generation_as_complete(run, monkeypatch):
+@pytest.mark.parametrize("crash", ["before_report", "before_unlink", "after_unlink"])
+def test_recovery_reports_a_committed_generation_as_complete(run, monkeypatch, crash):
     assert run.invoke() == 0
     old = assert_snapshot(run.output, run.lines)
     run.lines[1] = 800
+    unlink = Path.unlink
+    write = crawler.write_json_atomic
+
+    def interrupt_report(path, payload):
+        if path == run.output / "crawl-report.json" and payload["complete"]:
+            raise KeyboardInterrupt
+        write(path, payload)
+
+    def interrupt(self, *args, **kwargs):
+        if self == run.output / "identity-reconciliation.json":
+            if crash == "after_unlink":
+                unlink(self, *args, **kwargs)
+            raise KeyboardInterrupt
+        return unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if crash == "before_report":
+            patch.setattr(crawler, "write_json_atomic", interrupt_report)
+        else:
+            patch.setattr(Path, "unlink", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            run.invoke()
+    recover_publication(run.output)
+    assert assert_snapshot(run.output, run.lines) != old
+    scores = get(run.output, "/api/scores")
+    assert scores["crawl_progress"]["run_id"] == scores["run_id"]
+    assert scores["crawl_progress"]["status"] == "complete" and scores["crawl_progress"]["complete"]
+    for row in get(run.output, "/api/crawl-report")["succeeded"]:
+        assert Path(row["output_dir"]).is_dir()
+        assert all(Path(name).is_file() for name in row["written_files"])
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_unreadable_epoch_never_archives_or_invalidates_an_unchanged_subnet(run, monkeypatch, persistent):
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    marker = run.output / "subnets/1/identity-epoch.json"
+    read_text = Path.read_text
+    failed = False
+
+    def flaky(self, *args, **kwargs):
+        nonlocal failed
+        if self == marker and (persistent or not failed):
+            failed = True
+            raise OSError("temporary marker read error")
+        return read_text(self, *args, **kwargs)
+
+    run.fail = {1, 2}
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", flaky)
+        assert run.invoke() == 1
+    assert failed
+    assert not (run.output / "subnet-history/1").exists()
+    assert assert_snapshot(run.output, run.lines) == old
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_guard_preserves_ranking_after_exhausting_read_retries(run, monkeypatch, tmp_path, phase):
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    read_text = Path.read_text
+    failing = phase == "before"
+    failures = 0
+
+    def flaky(self, *args, **kwargs):
+        nonlocal failures
+        if failing and self == run.output / "subnet-scores.json":
+            failures += 1
+            raise OSError("storage unavailable")
+        return read_text(self, *args, **kwargs)
+
+    def crawl(log_dir):
+        nonlocal failing
+        failing = False
+        code = run.invoke()
+        failing = phase == "after"
+        return code
+
+    run.fail = {1, 2}
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", flaky)
+        code, baseline = scheduler._run_crawl_with_identity_guard(tmp_path, current)
+    assert code == 1 and failures == scheduler.SNAPSHOT_READ_ATTEMPTS
+    assert baseline == (current if phase == "before" else None)
+    assert assert_snapshot(run.output, run.lines) == old
+
+
+def test_live_restart_keeps_recovered_tree_hidden_until_identity_reconciliation(run, monkeypatch, tmp_path):
+    assert run.invoke() == 0
     unlink = Path.unlink
 
     def interrupt(self, *args, **kwargs):
@@ -844,11 +943,31 @@ def test_recovery_reports_a_committed_generation_as_complete(run, monkeypatch):
         patch.setattr(Path, "unlink", interrupt)
         with pytest.raises(KeyboardInterrupt):
             run.invoke()
-    recover_publication(run.output)
-    assert assert_snapshot(run.output, run.lines) != old
-    scores = get(run.output, "/api/scores")
-    assert scores["crawl_progress"]["run_id"] == scores["run_id"]
-    assert scores["crawl_progress"]["status"] == "complete" and scores["crawl_progress"]["complete"]
-    for row in get(run.output, "/api/crawl-report")["succeeded"]:
-        assert Path(row["output_dir"]).is_dir()
-        assert all(Path(name).is_file() for name in row["written_files"])
+
+    replacement = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+    current = scheduler._identity_fingerprint(list(map_rows(run, replacement)))
+    observed = []
+    fetch = JsonSubnetIdentityProvider.fetch
+
+    def observe():
+        observed.append(api.handle_api_request(run.output, "/api/scores").status)
+
+    def fetch_live(self, netuids=None):
+        observe()
+        return fetch(self, netuids)
+
+    def remove_guard(self, *args, **kwargs):
+        result = unlink(self, *args, **kwargs)
+        if self == run.output / "identity-reconciliation.json":
+            observe()
+        return result
+
+    monkeypatch.setattr(Path, "unlink", remove_guard)
+    monkeypatch.setattr(JsonSubnetIdentityProvider, "fetch", fetch_live)
+    monkeypatch.setattr(cli, "_provider_from_args", lambda args: JsonSubnetIdentityProvider(run.fixture))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    command = ["crawl", "--output-dir", str(run.output), "--verify-identities"]
+    monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: cli.main(command))
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, current)[0] == 0
+    assert observed[-1] == 200 and set(observed[:-1]) == {503}
+    assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
