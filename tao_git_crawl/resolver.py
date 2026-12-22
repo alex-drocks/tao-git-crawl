@@ -166,7 +166,7 @@ def write_resolution_outputs(document: ResolutionDocument, output_dir: str | Pat
     if scores_path.exists():
         try:
             unchanged = json.loads(targets_path.read_text(encoding="utf-8")) == document.to_dict()
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             unchanged = False
         if not unchanged:
             scores_path.unlink()

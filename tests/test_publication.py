@@ -3,7 +3,7 @@
 import json
 import os
 import subprocess
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +11,9 @@ import pytest
 from git_crawl.github import RepoInfo
 
 from tao_git_crawl import api, cli, crawler, scheduler, scoring
+from tao_git_crawl.credit import Window
 from tao_git_crawl.providers import JsonSubnetIdentityProvider
+from tao_git_crawl.publication import recover_publication
 
 ROWS = [
     {"netuid": 1, "registered_at": 11, "subnet_name": "One", "github_repo": "team/one"},
@@ -55,6 +57,7 @@ def run(tmp_path, monkeypatch):
             org=target,
             run=SimpleNamespace(status="success", run_id=f"run-{netuid}"),
             repo_state_updates=[],
+            commits=[],
             repositories=repositories,
             netuid=netuid,
             target=target,
@@ -651,22 +654,22 @@ def test_state_error_after_publication_keeps_the_new_ranking(run, monkeypatch, t
     assert_snapshot(run.output, run.lines)
 
 
-def test_unpublished_incremental_crawl_repeats_its_commits(tmp_path, monkeypatch):
-    # Real Git history and SQLite state, with only GitHub discovery replaced.
+@pytest.fixture
+def incremental(tmp_path, monkeypatch):
+    """Real Git history and SQLite state, with only GitHub discovery replaced."""
     source, output, fixture = tmp_path / "source", tmp_path / "output", tmp_path / "input.json"
 
     def git(*args):
         identity = ["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "-c", "commit.gpgsign=false"]
         subprocess.run(["git", "-C", str(source), *identity, *args], check=True, capture_output=True)
 
-    def commit(name):
+    def commit(name, authored_at):
         (source / name).write_text("x = 1\n")
         git("add", ".")
-        git("commit", "-m", name)
+        git("commit", "-m", name, "--date", authored_at)
 
     source.mkdir()
     git("init", "-b", "main")
-    commit("first.py")
     repo = RepoInfo(
         name="one", full_name="team/one", clone_url=source.as_uri(), ssh_url="", default_branch="main",
         pushed_at=None, archived=False, fork=False, private=False, language=None,
@@ -675,22 +678,177 @@ def test_unpublished_incremental_crawl_repeats_its_commits(tmp_path, monkeypatch
     monkeypatch.setattr(cli, "_resolver_config_from_args", lambda args: None)
     monkeypatch.setattr(cli, "token_from_env", lambda name: None)
     monkeypatch.setattr(crawler, "list_repositories_from_urls", lambda urls, **kwargs: [repo])
-    command = [
-        "crawl", "--from-json", str(fixture), "--output-dir", str(output), "--cache-dir", str(tmp_path / "cache"),
-        "--state-db", str(tmp_path / "state.sqlite"),
-    ]
+    monkeypatch.setattr(scoring, "_today_utc", lambda: date(2026, 12, 22))
+
+    def crawl(*args):
+        return cli.main([
+            "crawl", "--from-json", str(fixture), "--output-dir", str(output), "--cache-dir", str(tmp_path / "cache"),
+            "--state-db", str(tmp_path / "state.sqlite"), *args,
+        ])
 
     def paths():
         return [row["path"] for row in get(output, "/api/subnets/1/file-changes")["data"]]
 
-    assert cli.main(command) == 0
-    assert paths() == ["first.py"]
-    commit("second.py")
+    return SimpleNamespace(commit=commit, crawl=crawl, paths=paths)
+
+
+def test_unpublished_incremental_crawl_repeats_its_commits(incremental, monkeypatch):
+    incremental.commit("first.py", "2026-12-22T09:00:00Z")
+    assert incremental.crawl() == 0
+    assert incremental.paths() == ["first.py"]
+    incremental.commit("second.py", "2026-12-22T10:00:00Z")
     with monkeypatch.context() as patch:
         flaky_fetch(patch, lambda n: n > 1)
-        assert cli.main([*command, "--verify-identities"]) == 1
-    assert paths() == ["first.py"]
-    assert cli.main(command) == 0
-    assert paths() == ["second.py"]
-    assert cli.main(command) == 0
-    assert paths() == []
+        assert incremental.crawl("--verify-identities") == 1
+    assert incremental.paths() == ["first.py"]
+    assert incremental.crawl() == 0
+    assert incremental.paths() == ["second.py"]
+    assert incremental.crawl() == 0
+    assert incremental.paths() == []
+
+
+def test_incremental_crawl_over_midnight_credits_the_new_day_next_time(incremental, monkeypatch):
+    incremental.commit("first.py", "2026-12-22T21:00:00Z")
+    assert incremental.crawl() == 0
+    incremental.commit("second.py", "2026-12-23T00:05:00Z")
+    assert incremental.crawl() == 0
+    assert incremental.paths() == []
+    monkeypatch.setattr(scoring, "_today_utc", lambda: date(2026, 12, 23))
+    assert incremental.crawl() == 0
+    assert incremental.paths() == ["second.py"]
+    assert incremental.crawl() == 0
+    assert incremental.paths() == []
+
+
+@pytest.mark.parametrize(
+    ("until", "ahead", "kept"),
+    [
+        (None, timedelta(0), []),
+        (None, timedelta(days=1), []),
+        (None, timedelta(microseconds=-1), ["head"]),
+        # A wrong clock must not repeat the same delta for years.
+        (None, timedelta(days=9999), ["head"]),
+        # An explicit end is part of the saved scope, so later commits are never due.
+        ("2100-01-01T00:00:00Z", timedelta(0), ["head"]),
+    ],
+)
+def test_only_commits_of_the_next_window_hold_a_repository_head(until, ahead, kept):
+    window = Window.from_summary({"score_as_of": "2100-01-01", "history_until": until})
+    head = SimpleNamespace(repo="team/one")
+    other = SimpleNamespace(repo="team/other")
+    commit = SimpleNamespace(repo="team/one", authored_at=datetime(2100, 1, 2, tzinfo=UTC) + ahead)
+    result = SimpleNamespace(commits=[commit], repo_state_updates=[head, other])
+    settled = crawler._settled_updates(result, window)
+    assert settled == ([head, other] if kept else [other])
+
+
+def guard(run, monkeypatch, tmp_path, polls, views):
+    """Run the scheduler guard with fixed polls. Each crawl reads views[n] first, then ROWS."""
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: polls)
+    attempts = []
+
+    def crawl(log_dir):
+        run.watch = lambda n: run.fixture.write_text(json.dumps(ROWS))
+        attempts.append(run.invoke("--verify-identities", rows=views[min(len(attempts), len(views) - 1)]))
+        return attempts[-1]
+
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    baseline = scheduler._identity_fingerprint([*map_rows(run, ROWS)])
+    return scheduler._run_crawl_with_identity_guard(tmp_path, baseline), attempts
+
+
+def map_rows(run, rows):
+    run.fixture.write_text(json.dumps(rows))
+    return JsonSubnetIdentityProvider(run.fixture).fetch()
+
+
+OTHER_ROWS = [{**ROWS[0], "github_repo": "other/repo"}, *ROWS[1:]]
+
+
+@pytest.mark.parametrize("cold", [True, False])
+@pytest.mark.parametrize("chain_reachable", [True, False])
+def test_guard_retries_when_only_the_crawl_saw_a_change(run, monkeypatch, tmp_path, cold, chain_reachable):
+    if not cold:
+        assert run.invoke() == 0
+    current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    polls = current if chain_reachable else None
+    result, attempts = guard(run, monkeypatch, tmp_path, polls, [OTHER_ROWS, ROWS])
+    assert attempts == [1, 0] and result == (0, current)
+    assert_snapshot(run.output, run.lines)
+
+
+def test_guard_bounds_retries_when_every_crawl_sees_a_change(run, monkeypatch, tmp_path):
+    current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    result, attempts = guard(run, monkeypatch, tmp_path, current, [OTHER_ROWS])
+    assert attempts == [1, 1, 1] and result == (1, current)
+    get(run.output, "/api/scores", 503)
+    # The final marker must not make a later unrelated failure look like a change.
+    assert not scheduler._crawl_detected_identity_change(run.output)
+
+
+@pytest.mark.parametrize("settles_on", ["published", "previous"])
+def test_outage_after_publishing_other_identities_is_settled_by_the_next_poll(
+    run, monkeypatch, tmp_path, settles_on
+):
+    assert run.invoke() == 0
+    previous = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    published = scheduler._identity_fingerprint(list(map_rows(run, OTHER_ROWS)))
+    monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: run.invoke("--verify-identities", rows=OTHER_ROWS))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: None)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, previous) == (0, None)
+    live = published if settles_on == "published" else previous
+    clock = [0]
+    monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(scheduler.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: live)
+    assert scheduler._wait_for_crawl_trigger(86400, 900, None) == (live is previous, live)
+
+
+@pytest.mark.parametrize("name", ["subnet-scores.json", "subnet-targets.json"])
+@pytest.mark.parametrize("failing_read", [1, 2, 3, 4])
+def test_transient_read_error_never_discards_the_verified_ranking(run, monkeypatch, tmp_path, name, failing_read):
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: run.invoke())
+    opened, reads = Path.open, []
+
+    def flaky(self, *args, **kwargs):
+        if self == run.output / name:
+            reads.append(1)
+            if len(reads) == failing_read:
+                raise OSError("transient")
+        return opened(self, *args, **kwargs)
+
+    run.fail = {1, 2}
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", flaky)
+        assert scheduler._run_crawl_with_identity_guard(tmp_path, current)[0] == 1
+    assert assert_snapshot(run.output, run.lines) == old
+
+
+def test_recovery_reports_a_committed_generation_as_complete(run, monkeypatch):
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    run.lines[1] = 800
+    unlink = Path.unlink
+
+    def interrupt(self, *args, **kwargs):
+        if self == run.output / "identity-reconciliation.json":
+            raise KeyboardInterrupt
+        return unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            run.invoke()
+    recover_publication(run.output)
+    assert assert_snapshot(run.output, run.lines) != old
+    scores = get(run.output, "/api/scores")
+    assert scores["crawl_progress"]["run_id"] == scores["run_id"]
+    assert scores["crawl_progress"]["status"] == "complete" and scores["crawl_progress"]["complete"]
+    for row in get(run.output, "/api/crawl-report")["succeeded"]:
+        assert Path(row["output_dir"]).is_dir()
+        assert all(Path(name).is_file() for name in row["written_files"])

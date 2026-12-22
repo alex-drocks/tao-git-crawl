@@ -14,6 +14,7 @@ from .atomic_io import write_json_atomic
 from .identity_epochs import IDENTITY_EPOCH_SCHEMA_VERSION, IDENTITY_RECONCILIATION_FILENAME, epoch_scoped_target
 
 PREVIOUS_SUBNETS_DIRNAME = ".previous-subnets"
+STAGE_DIRNAME = ".pending-crawl"
 
 
 @contextmanager
@@ -46,7 +47,19 @@ def _binding(path: Path) -> dict:
 
 
 def published_scores(output: Path) -> dict | None:
-    """Only accept a whole generation bound to the current population and registration markers."""
+    """The verified ranking, or nothing to serve if it is invalid or cannot be read."""
+    try:
+        return verify_scores(output)
+    except OSError:
+        return None
+
+
+def verify_scores(output: Path) -> dict | None:
+    """Only accept a whole generation bound to the current population and registration markers.
+
+    None means there is no valid generation. A read error proves nothing about
+    it and is raised, so callers never discard a good ranking because of one.
+    """
     if (output / IDENTITY_RECONCILIATION_FILENAME).exists():
         return None
     try:
@@ -94,7 +107,7 @@ def published_scores(output: Path) -> dict | None:
                 ):
                     return None
         return aggregate
-    except (OSError, KeyError, TypeError, ValueError):
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
         return None
 
 
@@ -111,9 +124,31 @@ def recover_publication(output: Path) -> None:
     committed = scores.exists() and json.loads(scores.read_text(encoding="utf-8")).get("run_id") == marker["run_id"]
     if not committed and previous.exists():
         if (output / "subnets").exists():
-            (output / "subnets").rename(output / ".pending-crawl" / "subnets")
+            (output / "subnets").rename(output / STAGE_DIRNAME / "subnets")
         previous.rename(output / "subnets")
+    if committed:
+        _complete_report(output, marker["run_id"])
     sentinel.unlink()
+
+
+def _complete_report(output: Path, run_id: str) -> None:
+    """Match the progress report of an interrupted run to the generation it did commit."""
+    path = output / "crawl-report.json"
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return
+    if not isinstance(report, dict) or report.get("run_id") != run_id:
+        return
+    staged = str(output / STAGE_DIRNAME)
+
+    def live(value: str) -> str:
+        return str(output) + value.removeprefix(staged) if value.startswith(staged) else value
+
+    for row in report.get("succeeded", []):
+        row["output_dir"] = live(row["output_dir"])
+        row["written_files"] = [live(name) for name in row["written_files"]]
+    write_json_atomic(path, {**report, "status": "complete", "complete": True})
 
 
 def promote(output: Path, stage: Path, run_id: str) -> None:

@@ -68,6 +68,7 @@ def test_crawl_resolved_subnets_discovers_owner_repos_and_labels_metrics_by_subn
             run=SimpleNamespace(status="success", run_id="test-run-0"),
             repositories=list(repositories),
             repo_state_updates=[],
+            commits=[],
         )
 
     def fake_write_crawl_outputs(result, output_dir, *, write_json=True, write_csv_files=True):

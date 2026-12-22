@@ -489,6 +489,7 @@ tao-git-crawl crawl \
 For investor-facing score output, omit `--state-db` so each crawl output covers the complete selected `--since` window.
 Use `--state-db` only when you intentionally want incremental default-branch output from the previous stored heads.
 Stored heads advance only after a subnet's output is published, so the next run repeats the commits of a failed one.
+A repository with commits authored after the run's UTC cutoff keeps its previous head until a later run credits them.
 
 The pinned upstream `git-crawl` can count a shallow mirror's boundary as a full import or return zero activity for a
 missing advertised default branch. Use full mirrors and verify the advertised branch when investigating unexpected

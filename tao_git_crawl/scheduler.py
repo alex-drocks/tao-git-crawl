@@ -41,12 +41,13 @@ from .cli import EXIT_SUBNET_FAILURES
 from .identity_epochs import IDENTITY_RECONCILIATION_FILENAME, identity_epoch
 from .models import GITHUB_DISCOVERY_FIELDS, SubnetIdentityRecord
 from .providers import DEFAULT_NETWORK_ENDPOINTS, SubstrateSubnetIdentityProvider
-from .publication import published_scores
+from .publication import verify_scores
 
 logger = logging.getLogger("tao-git-crawl.scheduler")
 DEFAULT_CRAWL_WINDOW_DAYS = 365
 DEFAULT_IDENTITY_CHECK_SECONDS = 900
 MAX_IDENTITY_GUARD_RUNS = 3
+SNAPSHOT_READ_ATTEMPTS = 3
 # Exit 3 also publishes a complete generation and participates in identity retries.
 COMPLETED_CRAWL_EXIT_CODES = frozenset({0, EXIT_SUBNET_FAILURES})
 type IdentityFingerprint = tuple[tuple[int, int | None, str, tuple[str, ...]], ...]
@@ -224,9 +225,23 @@ def _wait_for_crawl_trigger(
         latest = current
 
 
-def _matches_snapshot(output: Path, fingerprint: IdentityFingerprint) -> bool:
-    scores = published_scores(output)
-    if not scores or {row["netuid"] for row in scores["scores"]} != {row[0] for row in fingerprint}:
+def _matches_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> bool:
+    """Compare the verified ranking with live identities, or only with its own bindings if there are none."""
+    for attempt in range(1, SNAPSHOT_READ_ATTEMPTS + 1):
+        try:
+            return _verify_snapshot(output, fingerprint)
+        except OSError as exc:
+            logger.warning("Could not read the published ranking: %s", exc)
+            if attempt < SNAPSHOT_READ_ATTEMPTS:
+                time.sleep(1)
+    return False
+
+
+def _verify_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> bool:
+    scores = verify_scores(output)
+    if scores is None or fingerprint is None:
+        return scores is not None
+    if {row["netuid"] for row in scores["scores"]} != {row[0] for row in fingerprint}:
         return False
     try:
         for netuid, block, name, fields in fingerprint:
@@ -235,9 +250,17 @@ def _matches_snapshot(output: Path, fingerprint: IdentityFingerprint) -> bool:
             marker = output / "subnets" / str(netuid) / "identity-epoch.json"
             if json.loads(marker.read_text(encoding="utf-8")) != identity_epoch(record).to_dict():
                 return False
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return False
     return True
+
+
+def _crawl_detected_identity_change(output: Path) -> bool:
+    try:
+        marker = json.loads((output / IDENTITY_RECONCILIATION_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(marker, dict) and marker.get("identity_changed") is True
 
 
 def _run_crawl_with_identity_guard(
@@ -260,12 +283,14 @@ def _run_crawl_with_identity_guard(
         # An unreachable chain says nothing about a change. Fall back to the last
         # known identities, or to the snapshot's own bindings if there are none.
         known = observed_after if observed_after is not None else before
-        verified = published and (
-            _matches_snapshot(output, known) if known is not None else published_scores(output) is not None
-        )
-        changed = observed_after is not None and (
-            (before is not None and observed_after != before)
-            or (exit_code in COMPLETED_CRAWL_EXIT_CODES and published and not verified)
+        verified = published and _matches_snapshot(output, known)
+        detected = exit_code not in COMPLETED_CRAWL_EXIT_CODES and _crawl_detected_identity_change(output)
+        changed = detected or (
+            observed_after is not None
+            and (
+                (before is not None and observed_after != before)
+                or (exit_code in COMPLETED_CRAWL_EXIT_CODES and published and not verified)
+            )
         )
         if not changed and exit_code not in COMPLETED_CRAWL_EXIT_CODES:
             if verified:
@@ -282,17 +307,20 @@ def _run_crawl_with_identity_guard(
             _write_identity_guard_failure(reason)
             return exit_code, known
         if not changed:
-            return exit_code, known
-        if published and not verified:
+            # The crawl verified its own identities, which can be newer than the last
+            # poll. Without a poll to settle it, compare the next one with the ranking.
+            unsettled = observed_after is None and published and not verified
+            return exit_code, None if unsettled else known
+        if detected or (published and not verified):
             _write_identity_guard_failure("subnet identity changed during crawl")
-        after = observed_after
+        after = known
         if attempt < MAX_IDENTITY_GUARD_RUNS:
             logger.warning(
                 "Subnet identity changed during crawl; starting immediate reconciliation crawl %d/%d",
                 attempt + 1,
                 MAX_IDENTITY_GUARD_RUNS,
             )
-            before = observed_after
+            before = known
             continue
 
         reason = (

@@ -24,7 +24,7 @@ from .providers import (
     JsonSubnetIdentityProvider,
     SubstrateSubnetIdentityProvider,
 )
-from .publication import PREVIOUS_SUBNETS_DIRNAME, output_writer, published_scores, recover_publication
+from .publication import PREVIOUS_SUBNETS_DIRNAME, output_writer, recover_publication, verify_scores
 from .registry import (
     RegistryError,
     load_registry,
@@ -274,7 +274,7 @@ def _run(args: argparse.Namespace) -> int:
                     time.sleep(delay)
             if {identity_epoch(r) for r in latest} != {identity_epoch(r) for r in records}:
                 write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
-                    "status": "failed", "reason": "identity changed during crawl",
+                    "status": "failed", "reason": "identity changed during crawl", "identity_changed": True,
                 })
                 raise RuntimeError("identity changed during crawl")
 
@@ -314,7 +314,7 @@ def _run(args: argparse.Namespace) -> int:
         if report_path:
             print(report_path)
         exit_code = _crawl_exit_code(report, fail_fast=args.fail_fast)
-        if exit_code == 1 and published_scores(args.output_dir) is None:
+        if exit_code == 1 and verify_scores(args.output_dir) is None:
             write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
                 "status": "failed", "reason": "crawl aborted or all crawled subnets failed",
             })

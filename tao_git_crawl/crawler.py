@@ -5,6 +5,7 @@ import shutil
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -32,9 +33,10 @@ from .attribution import (
     canonical_repository_rejection,
     target_attribution_rejection,
 )
+from .credit import Window
 from .identity_epochs import epoch_scoped_target
 from .models import GitHubTarget
-from .publication import promote, published_scores, recover_publication
+from .publication import STAGE_DIRNAME, promote, recover_publication, verify_scores
 from .resolver import ResolutionDocument, write_resolution_outputs
 from .scoring import write_score_outputs
 
@@ -193,8 +195,9 @@ def crawl_resolved_subnets(
     recover_publication(output_path)
     if not document.netuids:
         raise ValueError("refusing to publish an empty subnet population")
-    if not published_scores(output_path):
-        (output_path / "subnet-scores.json").unlink(missing_ok=True)
+    with suppress(OSError):  # An unreadable ranking may still be valid.
+        if verify_scores(output_path) is None:
+            (output_path / "subnet-scores.json").unlink(missing_ok=True)
     targets = output_path / "subnet-targets.json"
     if not targets.exists() or json.loads(targets.read_text(encoding="utf-8")) != document.to_dict():
         write_resolution_outputs(document, output_path)
@@ -213,7 +216,7 @@ def crawl_resolved_subnets(
     )
     deferred_states: list[_DeferredCrawlState] = []
     as_of = scoring._today_utc().isoformat()
-    stage = output_path / ".pending-crawl"
+    stage = output_path / STAGE_DIRNAME
 
     def publish_progress() -> None:
         _retry_write(lambda: write_json_atomic(report_path, report.to_dict()))
@@ -351,7 +354,9 @@ def crawl_resolved_subnets(
                     raise
                 if state_db:
                     deferred_states.append(
-                        _DeferredCrawlState(result.org, result.run, result.repo_state_updates)
+                        _DeferredCrawlState(
+                            result.org, result.run, _settled_updates(result, Window.from_summary(summary))
+                        )
                     )
                 success = SubnetCrawlSuccess(
                     netuid=netuid,
@@ -424,6 +429,20 @@ def crawl_resolved_subnets(
             with suppress(Exception):  # Keep the original error. Unsaved heads only repeat commits.
                 _finalize_deferred_states(deferred_states, state_db, published=False)
         raise
+
+
+def _settled_updates(result: Any, window: Window) -> list[Any]:
+    """Drop the new head of a repository that has commits just past this run's window.
+
+    A crawl can cross midnight and read commits that only the next window
+    credits. Its previous head must stay so the next delta includes them. A
+    commit dated further ahead has a wrong clock and must not hold it forever.
+    """
+    if window.inclusive:
+        return result.repo_state_updates
+    horizon = max(window.until + timedelta(days=1), datetime.now(UTC))
+    waiting = {commit.repo for commit in result.commits if window.until <= commit.authored_at <= horizon}
+    return [update for update in result.repo_state_updates if update.repo not in waiting]
 
 
 def _finalize_deferred_states(
