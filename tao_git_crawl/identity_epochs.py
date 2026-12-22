@@ -88,12 +88,34 @@ def reconcile_identity_epochs(
     output_dir: str | Path,
     *,
     full_snapshot: bool,
+    recovered_publication: bool = False,
     now: datetime | None = None,
 ) -> list[IdentityHistoryEvent]:
     """Run epoch reconciliation while publishing a fail-closed API sentinel."""
     output_path = Path(output_dir)
     detected_at = (now or datetime.now(UTC)).astimezone(UTC)
     sentinel_path = output_path / IDENTITY_RECONCILIATION_FILENAME
+    # Avoid even a short outage on the common unchanged restart. Any change
+    # in membership or attribution makes the prior population unsafe to reuse.
+    expected = {record.netuid: identity_epoch(record) for record in records}
+    subnets = output_path / "subnets"
+    unchanged = (
+        len(records) == len(expected)
+        and all(epoch.registered_at is not None for epoch in expected.values())
+        and all(_read_epoch_marker(subnets / str(n) / "identity-epoch.json") == e for n, e in expected.items())
+        and (
+            not full_snapshot
+            or not subnets.exists()
+            or all(int(p.name) in expected for p in subnets.iterdir() if p.name.isdigit() and p.is_dir())
+        )
+    )
+    if unchanged and recovered_publication:
+        # The writer restored a whole tree while keeping its publishing
+        # sentinel. Only the comparison above makes it safe to serve again.
+        sentinel_path.unlink()
+        return []
+    if unchanged and not sentinel_path.exists():
+        return []
     write_json_atomic(
         sentinel_path,
         {
@@ -118,6 +140,7 @@ def reconcile_identity_epochs(
             },
         )
         raise
+    (output_path / "subnet-scores.json").unlink(missing_ok=True)
     sentinel_path.unlink()
     return events
 
@@ -147,6 +170,8 @@ def _reconcile_identity_epochs(
         )
     subnets_path = output_path / "subnets"
     current_epochs = {record.netuid: identity_epoch(record) for record in records}
+    if len(current_epochs) != len(records):
+        raise ValueError("Duplicate subnet netuid in identity snapshot")
     events: list[IdentityHistoryEvent] = []
 
     for netuid, current in sorted(current_epochs.items()):
@@ -239,8 +264,8 @@ def _archive_subnet_dir(
 
 
 def _read_epoch_marker(path: Path) -> IdentityEpoch | None:
-    if not path.exists():
-        return None
+    # Propagate storage errors. Treating an unreadable marker as missing
+    # would archive an existing registration as unbound legacy data.
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
@@ -258,7 +283,7 @@ def _read_epoch_marker(path: Path) -> IdentityEpoch | None:
             subnet_name=str(payload.get("subnet_name", "")),
             attribution_fingerprint=str(payload["attribution_fingerprint"]),
         )
-    except (OSError, TypeError, ValueError, KeyError, json.JSONDecodeError):
+    except (FileNotFoundError, TypeError, ValueError, KeyError):
         return None
 
 

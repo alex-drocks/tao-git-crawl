@@ -320,3 +320,30 @@ def test_json_provider_keeps_netuids_past_128(tmp_path):
     records = list(JsonSubnetIdentityProvider(path).fetch())
 
     assert [record.netuid for record in records] == [129, 139]
+
+
+@pytest.mark.parametrize("field", ["identity", "subnet_identity"])
+def test_json_registration_comes_only_from_top_level(tmp_path, field):
+    path = tmp_path / "identities.json"
+    nested = {"registered_at": 11, "registration_block": 12, "github_repo": "team/example"}
+    rows = [{"netuid": 1, field: nested}, {"netuid": 2, field: nested, "registration_block": "22"}]
+    path.write_text(json.dumps(rows))
+    records = list(JsonSubnetIdentityProvider(path).fetch())
+    assert [(r.netuid, r.registered_at, r.github_repo) for r in records] == [
+        (1, None, "team/example"), (2, 22, "team/example")
+    ]
+
+
+@pytest.mark.parametrize("payload", [
+    '[{"netuid":142,"registered_at":11},{"net_uid":"142","registered_at":22}]',
+    '[{"netuid":1,"registered_at":11},{"netuid":1,"registered_at":11}]',
+    '{"netuid":1,"net_uid":2,"registered_at":11}',
+    '{"netuid":1,"registration_block":11,"registered_at":22}',
+    '{"netuid":1,"registered_at":11,"registered_at":22}',
+    '{"subnets":[],"records":[{"netuid":1}]}',
+])
+def test_json_rejects_ambiguous_snapshot_before_scope_filter(tmp_path, payload):
+    path = tmp_path / "identities.json"
+    path.write_text(payload)
+    with pytest.raises(ValueError):
+        list(JsonSubnetIdentityProvider(path).fetch([2]))

@@ -64,8 +64,11 @@ def test_crawl_resolved_subnets_discovers_owner_repos_and_labels_metrics_by_subn
     def fake_crawl_repositories(target_label, repositories, **kwargs):
         calls["crawls"].append((target_label, [item.full_name for item in repositories], kwargs))
         return SimpleNamespace(
+            org=target_label,
             run=SimpleNamespace(status="success", run_id="test-run-0"),
             repositories=list(repositories),
+            repo_state_updates=[],
+            commits=[],
         )
 
     def fake_write_crawl_outputs(result, output_dir, *, write_json=True, write_csv_files=True):
@@ -76,6 +79,7 @@ def test_crawl_resolved_subnets_discovers_owner_repos_and_labels_metrics_by_subn
         return [summary_path]
 
     def fake_finalize_crawl_state(result, state_db, **kwargs):
+        assert (tmp_path / "out" / "subnet-scores.json").exists()
         calls["finalized"].append((state_db, kwargs, len(calls["writes"])))
         return result
 
@@ -122,8 +126,8 @@ def test_crawl_resolved_subnets_discovers_owner_repos_and_labels_metrics_by_subn
             },
         )
     ]
-    assert calls["writes"] == [(tmp_path / "out" / "subnets" / "64" / "crawl", True, False)]
-    # Incremental state is finalized only after the subnet's outputs were written.
+    assert calls["writes"] == [(tmp_path / "out" / ".pending-crawl" / "subnets" / "64" / "crawl", True, False)]
+    # Incremental state is finalized only after the ranking was published.
     assert calls["finalized"] == [(tmp_path / "state" / "git-crawl.sqlite", {}, 1)]
     assert report.succeeded_netuids == [64]
     assert report.failed == []
@@ -189,7 +193,7 @@ def test_crawl_resolved_subnets_keeps_incremental_state_when_output_write_fails(
     assert [failure.reason for failure in report.failed] == ["disk full"]
 
 
-def test_crawl_resolved_subnets_publishes_score_progress_before_full_run_finishes(monkeypatch, tmp_path):
+def test_crawl_publishes_only_progress_before_full_run_finishes(monkeypatch, tmp_path):
     document = resolve_subnets(
         [
             SubnetIdentityRecord(netuid=1, subnet_name="One", github_repo="https://github.com/alice/api"),
@@ -209,10 +213,12 @@ def test_crawl_resolved_subnets_publishes_score_progress_before_full_run_finishe
     def fake_crawl_repositories(target_label, repositories, **kwargs):
         crawl_calls.append(target_label)
         if target_label.startswith("bittensor-subnet-2-"):
-            first_score = json.loads((output_dir / "subnets" / "1" / "score.json").read_text(encoding="utf-8"))
-            aggregate_scores = json.loads((output_dir / "subnet-scores.json").read_text(encoding="utf-8"))
-            assert first_score["status"] == "scored"
-            assert any(item["netuid"] == 1 and item["status"] == "scored" for item in aggregate_scores["scores"])
+            assert not (output_dir / "subnets" / "1" / "score.json").exists()
+            assert not (output_dir / "subnet-scores.json").exists()
+            report = json.loads((output_dir / "crawl-report.json").read_text())
+            assert report["pending_netuids"] == [2]
+            assert report["succeeded"][0]["netuid"] == 1
+            assert report["complete"] is False
         return SimpleNamespace(
             run=SimpleNamespace(status="success", run_id=f"test-run-{len(crawl_calls)}"),
             repositories=list(repositories),
@@ -635,7 +641,10 @@ def test_crawl_resolved_subnets_continues_after_unresolved_and_per_subnet_failur
     assert report.succeeded_netuids == [1]
     assert [(failure.netuid, failure.reason) for failure in report.failed] == [(2, "not found")]
     assert report.skipped_unresolved_netuids == [3]
+    assert report.status == "complete" and not report.pending
     assert (tmp_path / "out" / "subnets" / "1" / "crawl" / "summary.json").exists()
+    scores = json.loads((tmp_path / "out" / "subnet-scores.json").read_text())["scores"]
+    assert [s["status"] for s in scores] == ["no_crawlable_repositories", "crawl_failed", "unresolved"]
 
 
 def test_crawl_resolved_subnets_treats_non_success_crawl_status_as_failure(monkeypatch, tmp_path):
@@ -673,7 +682,8 @@ def test_crawl_resolved_subnets_treats_non_success_crawl_status_as_failure(monke
     assert report.failed[0].netuid == 1
     assert "crawl completed with status partial" in report.failed[0].reason
     assert "https://[REDACTED]@example.com/repo.git" in report.failed[0].reason
-    assert (tmp_path / "out" / "subnets" / "1" / "crawl" / "summary.json").exists()
+    assert (tmp_path / "out" / ".pending-crawl" / "subnets" / "1" / "crawl" / "summary.json").exists()
+    assert not (tmp_path / "out" / "subnet-scores.json").exists()
 
 
 def test_crawl_resolved_subnets_does_not_fetch_owner_targets_after_max_repos_is_reached(monkeypatch, tmp_path):

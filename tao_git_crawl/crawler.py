@@ -1,8 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+import shutil
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from git_crawl.github import (
     GitHubAPIError,
@@ -20,15 +26,18 @@ from git_crawl.pipeline import (
 )
 from git_crawl.redaction import redact_text
 
+from . import scoring
 from .atomic_io import write_json_atomic
 from .attribution import (
     canonical_owner_rejection,
     canonical_repository_rejection,
     target_attribution_rejection,
 )
+from .credit import Window
 from .identity_epochs import epoch_scoped_target
 from .models import GitHubTarget
-from .resolver import ResolutionDocument
+from .publication import STAGE_DIRNAME, promote, recover_publication, verify_scores
+from .resolver import ResolutionDocument, write_resolution_outputs
 from .scoring import write_score_outputs
 
 
@@ -110,6 +119,15 @@ class SubnetCrawlSuccess:
 
 
 @dataclass(frozen=True)
+class _DeferredCrawlState:
+    """The part of a crawl result needed to save its state, without holding its commit rows."""
+
+    org: str
+    run: Any
+    repo_state_updates: list[Any]
+
+
+@dataclass
 class SubnetCrawlReport:
     succeeded: list[SubnetCrawlSuccess]
     failed: list[SubnetCrawlFailure]
@@ -119,12 +137,24 @@ class SubnetCrawlReport:
     fallback_used: list[SubnetFallbackUse] = field(default_factory=list)
     skipped_attribution: list[SubnetCrawlSkip] = field(default_factory=list)
 
+    run_id: str = field(default_factory=lambda: uuid4().hex)
+    pending: set[int] = field(default_factory=set)
+    status: str = "running"
+    total: int = 0
+
     @property
     def succeeded_netuids(self) -> list[int]:
         return [item.netuid for item in self.succeeded]
 
     def to_dict(self) -> dict[str, object]:
         return {
+            "run_id": self.run_id,
+            "status": self.status,
+            "complete": self.status == "complete",
+            "total": self.total,
+            "failed_count": len(self.failed),
+            "pending_count": len(self.pending),
+            "pending_netuids": sorted(self.pending),
             "succeeded": [item.to_dict() for item in self.succeeded],
             "failed": [item.to_dict() for item in self.failed],
             "skipped_unresolved_netuids": list(self.skipped_unresolved_netuids),
@@ -151,6 +181,7 @@ def crawl_resolved_subnets(
     ref_scope: str = REF_SCOPE_DEFAULT_BRANCH,
     workers: int = 1,
     fail_fast: bool = False,
+    verify_identities: Callable[[], None] | None = None,
     commit_changes_filtration_level: CommitChangesFiltrationLevel = DEFAULT_COMMIT_CHANGES_FILTRATION_LEVEL,
 ) -> SubnetCrawlReport:
     """Crawl each resolved subnet independently under subnet-scoped target labels."""
@@ -161,251 +192,293 @@ def crawl_resolved_subnets(
     skipped_inaccessible: list[SubnetCrawlSkip] = []
     skipped_attribution: list[SubnetCrawlSkip] = []
     fallback_used: list[SubnetFallbackUse] = []
-    unresolved_netuids = {item.netuid for item in document.unresolved}
-    _publish_progress_outputs(
-        document,
-        output_path,
+    recover_publication(output_path)
+    if not document.netuids:
+        raise ValueError("refusing to publish an empty subnet population")
+    with suppress(OSError):  # An unreadable ranking may still be valid.
+        if verify_scores(output_path) is None:
+            (output_path / "subnet-scores.json").unlink(missing_ok=True)
+    targets = output_path / "subnet-targets.json"
+    if not targets.exists() or json.loads(targets.read_text(encoding="utf-8")) != document.to_dict():
+        write_resolution_outputs(document, output_path)
+    unresolved = sorted({item.netuid for item in document.unresolved})
+    report_path = output_path / "crawl-report.json"
+    report = SubnetCrawlReport(
         succeeded=succeeded,
         failed=failed,
-        skipped_unresolved_netuids=unresolved_netuids,
+        skipped_unresolved_netuids=unresolved,
         skipped_inaccessible=skipped_inaccessible,
-        skipped_attribution=skipped_attribution,
+        report_path=report_path,
         fallback_used=fallback_used,
+        skipped_attribution=skipped_attribution,
+        pending=set(document.netuids) - set(unresolved),
+        total=len(document.netuids),
     )
+    deferred_states: list[_DeferredCrawlState] = []
+    as_of = scoring._today_utc().isoformat()
+    stage = output_path / STAGE_DIRNAME
 
-    for netuid in document.netuids:
-        subnet_document = document.for_netuid(netuid)
-        if not subnet_document.targets:
-            continue
-        target_label = epoch_scoped_target(
-            subnet_document.target_label,
-            subnet_document.identity_epoch_for_netuid(netuid),
-        )
-        try:
-            resolution = _resolve_repositories_for_subnet(
-                subnet_document.targets,
-                token=token,
-                active_since=active_since,
-                include_archived=include_archived,
-                include_forks=include_forks,
-                max_repos=max_repos,
+    def publish_progress() -> None:
+        _retry_write(lambda: write_json_atomic(report_path, report.to_dict()))
+
+    try:
+        publish_progress()
+        if stage.exists():
+            shutil.rmtree(stage)
+        for netuid in document.netuids:
+            subnet_document = document.for_netuid(netuid)
+            if not subnet_document.targets:
+                continue
+            target_label = epoch_scoped_target(
+                subnet_document.target_label,
+                subnet_document.identity_epoch_for_netuid(netuid),
             )
-            if _should_retry_with_fallback(resolution, subnet_document.fallback_targets):
-                fallback_resolution = _resolve_repositories_for_subnet(
-                    subnet_document.fallback_targets,
+            try:
+                resolution = _resolve_repositories_for_subnet(
+                    subnet_document.targets,
                     token=token,
                     active_since=active_since,
                     include_archived=include_archived,
                     include_forks=include_forks,
                     max_repos=max_repos,
                 )
-                if fallback_resolution.repositories:
-                    fallback_used.append(
-                        SubnetFallbackUse(
-                            netuid=netuid,
-                            target_label=target_label,
-                            primary_reasons=[
-                                *resolution.skipped_inaccessible,
-                                *resolution.attribution_rejections,
-                            ],
-                            fallback_targets=[target.url for target in subnet_document.fallback_targets],
+                if _should_retry_with_fallback(resolution, subnet_document.fallback_targets):
+                    fallback_resolution = _resolve_repositories_for_subnet(
+                        subnet_document.fallback_targets,
+                        token=token,
+                        active_since=active_since,
+                        include_archived=include_archived,
+                        include_forks=include_forks,
+                        max_repos=max_repos,
+                    )
+                    if fallback_resolution.repositories:
+                        fallback_used.append(
+                            SubnetFallbackUse(
+                                netuid=netuid,
+                                target_label=target_label,
+                                primary_reasons=[
+                                    *resolution.skipped_inaccessible,
+                                    *resolution.attribution_rejections,
+                                ],
+                                fallback_targets=[target.url for target in subnet_document.fallback_targets],
+                            )
                         )
-                    )
-                    skipped_inaccessible.extend(
-                        SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
-                        for reason in fallback_resolution.skipped_inaccessible
-                    )
-                    skipped_attribution.extend(
-                        SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
-                        for reason in fallback_resolution.attribution_rejections
-                    )
-                    resolution = fallback_resolution
+                        skipped_inaccessible.extend(
+                            SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
+                            for reason in fallback_resolution.skipped_inaccessible
+                        )
+                        skipped_attribution.extend(
+                            SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
+                            for reason in fallback_resolution.attribution_rejections
+                        )
+                        resolution = fallback_resolution
+                    else:
+                        skipped_inaccessible.extend(
+                            SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
+                            for reason in resolution.skipped_inaccessible
+                        )
+                        skipped_inaccessible.extend(
+                            SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
+                            for reason in fallback_resolution.skipped_inaccessible
+                        )
+                        skipped_attribution.extend(
+                            SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
+                            for reason in resolution.attribution_rejections
+                        )
+                        skipped_attribution.extend(
+                            SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
+                            for reason in fallback_resolution.attribution_rejections
+                        )
+                        continue
                 else:
                     skipped_inaccessible.extend(
                         SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
                         for reason in resolution.skipped_inaccessible
                     )
-                    skipped_inaccessible.extend(
-                        SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
-                        for reason in fallback_resolution.skipped_inaccessible
-                    )
                     skipped_attribution.extend(
                         SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
                         for reason in resolution.attribution_rejections
                     )
-                    skipped_attribution.extend(
-                        SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
-                        for reason in fallback_resolution.attribution_rejections
-                    )
-                    _publish_progress_outputs(
-                        document,
-                        output_path,
-                        succeeded=succeeded,
-                        failed=failed,
-                        skipped_unresolved_netuids=unresolved_netuids,
-                        skipped_inaccessible=skipped_inaccessible,
-                        skipped_attribution=skipped_attribution,
-                        fallback_used=fallback_used,
-                    )
-                    continue
-            else:
-                skipped_inaccessible.extend(
-                    SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
-                    for reason in resolution.skipped_inaccessible
+                    if not resolution.repositories and (
+                        resolution.skipped_inaccessible or resolution.attribution_rejections
+                    ):
+                        continue
+                result = crawl_repositories(
+                    target_label,
+                    resolution.repositories,
+                    cache_dir=cache_path,
+                    state_db=state_db,
+                    active_since=active_since,
+                    since=since,
+                    until=until,
+                    include_archived=include_archived,
+                    include_forks=include_forks,
+                    max_repos=max_repos,
+                    prefer_ssh=prefer_ssh,
+                    ref_scope=ref_scope,
+                    workers=workers,
+                    fail_fast=fail_fast,
+                    commit_changes_filtration_level=commit_changes_filtration_level,
+                    # Advance incremental repo state only after publication, so an unpublished
+                    # crawl does not drop its commits from the next delta.
+                    finalize_state=state_db is None,
                 )
-                skipped_attribution.extend(
-                    SubnetCrawlSkip(netuid=netuid, target_label=target_label, reason=reason)
-                    for reason in resolution.attribution_rejections
-                )
-                if not resolution.repositories and (
-                    resolution.skipped_inaccessible or resolution.attribution_rejections
-                ):
-                    _publish_progress_outputs(
-                        document,
-                        output_path,
-                        succeeded=succeeded,
-                        failed=failed,
-                        skipped_unresolved_netuids=unresolved_netuids,
-                        skipped_inaccessible=skipped_inaccessible,
-                        skipped_attribution=skipped_attribution,
-                        fallback_used=fallback_used,
+                subnet_output_dir = stage / "subnets" / str(netuid) / "crawl"
+                try:
+                    written_files = tuple(
+                        write_crawl_outputs(
+                            result,
+                            subnet_output_dir,
+                            write_json=True,
+                            write_csv_files=False,
+                        )
                     )
-                    continue
-            result = crawl_repositories(
-                target_label,
-                resolution.repositories,
-                cache_dir=cache_path,
-                state_db=state_db,
-                active_since=active_since,
-                since=since,
-                until=until,
-                include_archived=include_archived,
-                include_forks=include_forks,
-                max_repos=max_repos,
-                prefer_ssh=prefer_ssh,
-                ref_scope=ref_scope,
-                workers=workers,
-                fail_fast=fail_fast,
-                commit_changes_filtration_level=commit_changes_filtration_level,
-                # Like the git-crawl CLI, advance incremental repo state only after outputs are
-                # written, so a failed write does not drop those commits from the next delta.
-                finalize_state=state_db is None,
-            )
-            subnet_output_dir = output_path / "subnets" / str(netuid) / "crawl"
-            try:
-                written_files = tuple(
-                    write_crawl_outputs(
-                        result,
-                        subnet_output_dir,
-                        write_json=True,
-                        write_csv_files=False,
+                    summary_path = subnet_output_dir / "summary.json"
+                    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                    summary.update(
+                        snapshot_id=report.run_id,
+                        score_as_of=as_of,
+                        commit_changes_filtration_level=commit_changes_filtration_level,
                     )
-                )
-            except Exception as exc:
+                    write_json_atomic(summary_path, summary)
+                except Exception as exc:
+                    if state_db:
+                        error_messages = [result.run.error_message, f"output write failed: {exc}"]
+                        finalize_crawl_state(
+                            result,
+                            state_db,
+                            status="failed",
+                            error_message=redact_text("; ".join(message for message in error_messages if message)),
+                            update_repo_states=False,
+                        )
+                    raise
                 if state_db:
-                    error_messages = [result.run.error_message, f"output write failed: {exc}"]
-                    finalize_crawl_state(
-                        result,
-                        state_db,
-                        status="failed",
-                        error_message=redact_text("; ".join(message for message in error_messages if message)),
-                        update_repo_states=False,
+                    deferred_states.append(
+                        _DeferredCrawlState(
+                            result.org, result.run, _settled_updates(result, Window.from_summary(summary))
+                        )
                     )
-                raise
-            if state_db:
-                result = finalize_crawl_state(result, state_db)
-            success = SubnetCrawlSuccess(
-                netuid=netuid,
-                target_label=target_label,
-                output_dir=subnet_output_dir,
-                repositories=len(result.repositories),
-                status=result.run.status,
-                run_id=getattr(result.run, "run_id", ""),
-                written_files=written_files,
-            )
-            if result.run.status == "success":
-                succeeded.append(success)
-                _publish_progress_outputs(
-                    document,
-                    output_path,
-                    succeeded=succeeded,
-                    failed=failed,
-                    skipped_unresolved_netuids=unresolved_netuids,
-                    skipped_inaccessible=skipped_inaccessible,
-                    skipped_attribution=skipped_attribution,
-                    fallback_used=fallback_used,
-                )
-                continue
-            failed.append(
-                SubnetCrawlFailure(
+                success = SubnetCrawlSuccess(
                     netuid=netuid,
                     target_label=target_label,
-                    reason=_crawl_status_failure_reason(result),
+                    output_dir=subnet_output_dir,
+                    repositories=len(result.repositories),
+                    status=result.run.status,
+                    run_id=getattr(result.run, "run_id", ""),
+                    written_files=written_files,
                 )
-            )
-            _publish_progress_outputs(
-                document,
-                output_path,
-                succeeded=succeeded,
-                failed=failed,
-                skipped_unresolved_netuids=unresolved_netuids,
-                skipped_inaccessible=skipped_inaccessible,
-                skipped_attribution=skipped_attribution,
-                fallback_used=fallback_used,
-            )
-            if fail_fast:
-                break
-        except Exception as exc:  # noqa: BLE001 - per-subnet failures should not abort the whole dataset
-            failed.append(SubnetCrawlFailure(netuid=netuid, target_label=target_label, reason=redact_text(exc)))
-            _publish_progress_outputs(
-                document,
-                output_path,
-                succeeded=succeeded,
-                failed=failed,
-                skipped_unresolved_netuids=unresolved_netuids,
-                skipped_inaccessible=skipped_inaccessible,
-                skipped_attribution=skipped_attribution,
-                fallback_used=fallback_used,
-            )
-            if fail_fast:
-                break
+                if result.run.status == "success":
+                    succeeded.append(success)
+                    continue
+                failed.append(
+                    SubnetCrawlFailure(
+                        netuid=netuid,
+                        target_label=target_label,
+                        reason=_crawl_status_failure_reason(result),
+                    )
+                )
+                if fail_fast:
+                    break
+            except Exception as exc:  # noqa: BLE001 - per-subnet failures should not abort the whole dataset
+                failed.append(SubnetCrawlFailure(netuid=netuid, target_label=target_label, reason=redact_text(exc)))
+                if fail_fast:
+                    break
+            finally:
+                outcomes = (succeeded, failed, skipped_inaccessible, skipped_attribution)
+                if any(items and items[-1].netuid == netuid for items in outcomes):
+                    report.pending.discard(netuid)
+                publish_progress()
 
-    return _publish_progress_outputs(
-        document,
-        output_path,
-        succeeded=succeeded,
-        failed=failed,
-        skipped_unresolved_netuids=unresolved_netuids,
-        skipped_inaccessible=skipped_inaccessible,
-        skipped_attribution=skipped_attribution,
-        fallback_used=fallback_used,
-    )
+        # An explicit failure is terminal. A fail-fast abort is incomplete
+        # even if the failure happened on the last target.
+        if report.pending or (failed and (fail_fast or not succeeded)):
+            report.status = "failed"
+            publish_progress()
+        else:
+            report.status = "publishing"
+            publish_progress()
+            # A partial upstream run or a failed write may have left files
+            # behind. A failed row publishes its zero score alone.
+            for failure in failed:
+                partial = stage / "subnets" / str(failure.netuid) / "crawl"
+                if partial.exists():
+                    shutil.rmtree(partial)
+            _retry_write(lambda: write_json_atomic(stage / "crawl-report.json", report.to_dict()))
+            _retry_write(lambda: write_score_outputs(document, stage))
+            if verify_identities is not None:
+                verify_identities()
+
+            def complete_report() -> None:
+                report.succeeded = [
+                    replace(
+                        item,
+                        output_dir=output_path / item.output_dir.relative_to(stage),
+                        written_files=tuple(output_path / path.relative_to(stage) for path in item.written_files),
+                    )
+                    for item in succeeded
+                ]
+                report.status = "complete"
+                publish_progress()
+
+            promote(output_path, stage, report.run_id, on_commit=complete_report)
+        try:
+            _finalize_deferred_states(deferred_states, state_db, published=report.status == "complete")
+        except Exception as exc:
+            raise RuntimeError(f"could not save incremental crawl state: {redact_text(exc)}") from exc
+        return report
+    except (Exception, KeyboardInterrupt):
+        if report.status != "complete":
+            report.status = "failed"
+            publish_progress()
+            with suppress(Exception):  # Keep the original error. Unsaved heads only repeat commits.
+                _finalize_deferred_states(deferred_states, state_db, published=False)
+        raise
 
 
-def _publish_progress_outputs(
-    document: ResolutionDocument,
-    output_path: Path,
+def _settled_updates(result: Any, window: Window) -> list[Any]:
+    """Drop the new head of a repository that has commits just past this run's window.
+
+    A crawl can cross midnight and read commits that only the next window
+    credits. Its previous head must stay so the next delta includes them. A
+    commit dated further ahead has a wrong clock and must not hold it forever.
+    """
+    if window.inclusive:
+        return result.repo_state_updates
+    horizon = max(window.until + timedelta(days=1), datetime.now(UTC))
+    waiting = {commit.repo for commit in result.commits if window.until <= commit.authored_at <= horizon}
+    return [update for update in result.repo_state_updates if update.repo not in waiting]
+
+
+def _finalize_deferred_states(
+    states: list[_DeferredCrawlState],
+    state_db: str | Path | None,
     *,
-    succeeded: list[SubnetCrawlSuccess],
-    failed: list[SubnetCrawlFailure],
-    skipped_unresolved_netuids: set[int],
-    skipped_inaccessible: list[SubnetCrawlSkip],
-    skipped_attribution: list[SubnetCrawlSkip],
-    fallback_used: list[SubnetFallbackUse],
-) -> SubnetCrawlReport:
-    report = SubnetCrawlReport(
-        succeeded=list(succeeded),
-        failed=list(failed),
-        skipped_unresolved_netuids=sorted(skipped_unresolved_netuids),
-        skipped_inaccessible=list(skipped_inaccessible),
-        report_path=output_path / "crawl-report.json",
-        fallback_used=list(fallback_used),
-        skipped_attribution=list(skipped_attribution),
-    )
-    report_path = output_path / "crawl-report.json"
-    write_json_atomic(report_path, report.to_dict())
-    write_score_outputs(document, output_path)
-    return report
+    published: bool,
+) -> None:
+    """Record finished runs, advancing repo heads only for output that was published."""
+    while states:
+        state = states.pop(0)
+        if not published:
+            finalize_crawl_state(
+                state,
+                state_db,
+                status="failed",
+                error_message="crawl output was not published",
+                update_repo_states=False,
+            )
+        elif state.run.status == "success":
+            finalize_crawl_state(state, state_db)
+        else:
+            # A partial crawl scores zero and its output is discarded.
+            finalize_crawl_state(state, state_db, update_repo_states=False)
+
+
+def _retry_write(write: Callable[[], object]) -> None:
+    """A publication retry must never re-acquire a subnet or change its outcome."""
+    try:
+        write()
+    except OSError:
+        write()
 
 
 def _resolve_repositories_for_subnet(

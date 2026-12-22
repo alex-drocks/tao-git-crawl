@@ -6,11 +6,11 @@ import os
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 from math import ceil
 from pathlib import Path
 from threading import Lock
@@ -19,12 +19,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .activity_filter import (
     CODE_ACTIVITY_EXCLUDED_CHURN_CLASSES,
     credit_exclusions_from_document,
-    has_valid_churn_metrics,
-    is_credited_change,
-    noise_change_class,
 )
+from .credit import Commit, Window, credited_changes, credited_commits, history_commits
 from .identity_epochs import IDENTITY_HISTORY_SCHEMA_VERSION, IDENTITY_RECONCILIATION_FILENAME
 from .models import CreditExclusion
+from .publication import file_version, published_scores
 
 DEFAULT_OUTPUT_DIR = Path("/data/output")
 DEFAULT_HOST = "0.0.0.0"
@@ -88,6 +87,7 @@ class ApiCrawlReportState:
     inaccessible_reasons: dict[int, list[str]]
     attribution_reasons: dict[int, list[str]]
     skipped_unresolved: set[int]
+    scores: dict[int, dict] | None = None
 
 
 class ApiProblem(ValueError):
@@ -138,6 +138,25 @@ class SlidingWindowRateLimiter:
 
 def handle_api_request(output_dir: str | Path, raw_target: str) -> ApiResponse:
     output_path = Path(output_dir)
+    before = _generation(output_path)
+    response = _handle_request(output_path, raw_target)
+    if before != _generation(output_path):
+        return ApiResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "snapshot changed during request"})
+    return response
+
+
+def _generation(output: Path) -> tuple:
+    # A request (especially a cold overview scan) can span a whole promotion.
+    result = []
+    for name in ("subnet-scores.json", IDENTITY_RECONCILIATION_FILENAME, "subnets"):
+        try:
+            result.append(file_version((output / name).stat()))
+        except FileNotFoundError:
+            result.append(None)
+    return tuple(result)
+
+
+def _handle_request(output_path: Path, raw_target: str) -> ApiResponse:
     parsed = urlparse(raw_target)
     parts = [unquote(part) for part in parsed.path.strip("/").split("/") if part]
     query = parse_qs(parsed.query)
@@ -152,11 +171,14 @@ def handle_api_request(output_dir: str | Path, raw_target: str) -> ApiResponse:
                 health,
             )
         if parts == ["api", "crawl-report"]:
-            _require_no_identity_reconciliation(output_path)
             return ApiResponse(HTTPStatus.OK, _read_json_required(output_path / "crawl-report.json"))
         if parts == ["api", "scores"]:
-            _require_no_identity_reconciliation(output_path)
-            return ApiResponse(HTTPStatus.OK, _read_json_required(output_path / "subnet-scores.json"))
+            scores = published_scores(output_path)
+            progress = _progress(output_path)
+            if scores is None:
+                problem = {"error": "no verified complete snapshot", **progress}
+                return ApiResponse(HTTPStatus.SERVICE_UNAVAILABLE, problem)
+            return ApiResponse(HTTPStatus.OK, {**scores, **progress})
         if parts == ["api", "identity-history"]:
             history = _read_json_optional(output_path / "identity-history.json")
             return ApiResponse(
@@ -166,7 +188,7 @@ def handle_api_request(output_dir: str | Path, raw_target: str) -> ApiResponse:
                 else {"schema_version": IDENTITY_HISTORY_SCHEMA_VERSION, "events": []},
             )
         if parts == ["api", "subnets"]:
-            return ApiResponse(HTTPStatus.OK, {"data": list_subnets(output_path)})
+            return ApiResponse(HTTPStatus.OK, {"data": list_subnets(output_path), **_progress(output_path)})
         if len(parts) >= 3 and parts[:2] == ["api", "subnets"]:
             netuid = _parse_netuid(parts[2])
             if len(parts) == 3:
@@ -178,6 +200,8 @@ def handle_api_request(output_dir: str | Path, raw_target: str) -> ApiResponse:
         raise ApiProblem(HTTPStatus.NOT_FOUND, "unknown endpoint")
     except ApiProblem as exc:
         return ApiResponse(exc.status, {"error": exc.message})
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return ApiResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "could not read crawl files"})
 
 
 def list_subnets(output_dir: str | Path) -> list[dict[str, object]]:
@@ -232,16 +256,20 @@ def get_subnet_dataset(
 
     if dataset in JSON_DATASETS:
         if dataset == "summary":
-            _require_current_crawl_output(output_path, netuid)
+            report_state = _require_current_crawl_output(output_path, netuid)
             return _summary_with_score(
                 _read_json_required(crawl_dir / JSON_DATASETS[dataset]),
-                _read_json_optional(subnet_dir / "score.json"),
+                _published_row(report_state, netuid),
                 crawl_dir,
             )
         if dataset == "manifest":
             _require_current_crawl_output(output_path, netuid)
         if dataset == "score":
             _require_no_identity_reconciliation(output_path)
+            score = _published_row(_crawl_report_state(output_path), netuid)
+            if score is None:
+                raise ApiProblem(HTTPStatus.NOT_FOUND, f"no published score for subnet {netuid}")
+            return score
         path = (
             (crawl_dir / JSON_DATASETS[dataset])
             if dataset in {"summary", "manifest"}
@@ -253,43 +281,27 @@ def get_subnet_dataset(
         _require_current_crawl_output(output_path, netuid)
         limit = _parse_query_int(query_params, "limit", DEFAULT_LIMIT)
         offset = _parse_query_int(query_params, "offset", 0)
-        if dataset == "file-changes":
-            exclusions = _credit_exclusions(crawl_dir)
-            return _read_jsonl_page(
-                crawl_dir / JSONL_DATASETS[dataset],
-                limit=limit,
-                offset=offset,
-                row_filter=lambda row: _is_code_change_row(row, exclusions),
-                row_transform=_file_change_row_payload,
-            )
-        if dataset == "commits":
-            credited_commit_stats = _credited_commit_stats_from_file_changes(crawl_dir)
-            if credited_commit_stats is not None:
-                return _read_jsonl_page(
-                    crawl_dir / JSONL_DATASETS[dataset],
-                    limit=limit,
-                    offset=offset,
-                    row_filter=lambda row: (
-                        _commit_key(row) in credited_commit_stats if isinstance(row, dict) else False
-                    ),
-                    row_transform=lambda row: _commit_row_payload(row, credited_commit_stats),
-                )
-            return _read_jsonl_page(
-                crawl_dir / JSONL_DATASETS[dataset],
-                limit=limit,
-                offset=offset,
-                row_transform=_files_changed_row_payload,
-            )
-        if dataset in DAY_DATASETS:
-            day_rows = _day_rows_from_code_activity(crawl_dir, dataset)
-            if day_rows is not None:
-                return _paginate_rows(day_rows, limit=limit, offset=offset)
-            return _read_jsonl_page(
-                crawl_dir / JSONL_DATASETS[dataset],
-                limit=limit,
-                offset=offset,
-                row_transform=_files_changed_row_payload,
-            )
+        if dataset in {"commits", "file-changes", *DAY_DATASETS}:
+            summary = _mapping(_read_json_optional(crawl_dir / "summary.json"))
+            if (crawl_dir / "file_changes.jsonl").exists() and (crawl_dir / "commits.jsonl").exists():
+                window = Window.from_summary(summary)
+                exclusions = _credit_exclusions(crawl_dir)
+                if dataset == "file-changes":
+                    changes = credited_changes(crawl_dir, history_commits(crawl_dir, window), exclusions)
+                    limit = min(max(limit, 1), MAX_LIMIT)
+                    offset = max(offset, 0)
+                    page = [_file_change_row_payload(row) for row in islice(changes, offset, offset + limit + 1)]
+                    return _pagination_payload(page[:limit], offset=offset, limit=limit, has_more=len(page) > limit)
+                commits = credited_commits(crawl_dir, window, exclusions)
+                if dataset == "commits":
+                    limit = min(max(limit, 1), MAX_LIMIT)
+                    offset = max(offset, 0)
+                    page = [_files_changed_row_payload(c.row) | c.stats for c in commits[offset : offset + limit]]
+                    return _pagination_payload(page, offset=offset, limit=limit, has_more=offset + limit < len(commits))
+                return _paginate_rows(_day_rows_from_code_activity(commits, dataset), limit=limit, offset=offset)
+            if summary.get("snapshot_id") or dataset == "file-changes":
+                raise ApiProblem(HTTPStatus.NOT_FOUND, "credited details unavailable")
+
         return _read_jsonl_page(
             crawl_dir / JSONL_DATASETS[dataset],
             limit=limit,
@@ -480,6 +492,17 @@ def _routes_payload() -> dict[str, object]:
     }
 
 
+def _progress(output_dir: Path) -> dict:
+    try:
+        report = _mapping(_read_json_optional(output_dir / "crawl-report.json"))
+    except ApiProblem:
+        return {}  # A progress read must not suppress a verified snapshot.
+    if not report.get("run_id"):
+        return {}
+    keys = ("run_id", "status", "complete", "total", "pending_count", "failed_count")
+    return {"crawl_progress": {key: report.get(key) for key in keys}}
+
+
 def _health_payload(output_dir: Path) -> dict[str, object]:
     reconciliation = _read_json_optional(output_dir / IDENTITY_RECONCILIATION_FILENAME)
     payload: dict[str, object] = {
@@ -489,6 +512,8 @@ def _health_payload(output_dir: Path) -> dict[str, object]:
     }
     if reconciliation is not None:
         payload["identity_reconciliation"] = reconciliation
+    if (output_dir / "crawl-report.json").exists() and not (output_dir / "subnet-scores.json").is_file():
+        payload["ok"] = False
     return payload
 
 
@@ -525,23 +550,20 @@ def _subnet_overview(subnet_dir: Path, *, report_state: ApiCrawlReportState | No
 
 def _subnet_overview_cache_key(subnet_dir: Path, report_state: ApiCrawlReportState | None) -> object:
     netuid = int(subnet_dir.name)
-    return (
-        _is_current_crawl_output(report_state, netuid),
-        json.dumps(_current_crawl_payload(report_state, netuid), sort_keys=True),
-        (subnet_dir.parents[1] / IDENTITY_RECONCILIATION_FILENAME).exists(),
-        _directory_fingerprint(subnet_dir),
-        _directory_fingerprint(subnet_dir / "crawl"),
-    )
-
-
-def _directory_fingerprint(directory: Path) -> tuple[tuple[str, int, int, int], ...]:
-    """Identify the files directly inside ``directory``; atomic replacement changes the inode."""
-    try:
-        with os.scandir(directory) as entries:
-            stats = [(entry.name, entry.stat()) for entry in entries if entry.is_file()]
-    except OSError:
-        return ()
-    return tuple(sorted((name, stat.st_ino, stat.st_mtime_ns, stat.st_size) for name, stat in stats))
+    # Only these files feed the overview. Avoid enumerating every dataset
+    # and diagnostic file on every request.
+    names = ("subnet-targets.json", "unresolved.json", "identity-epoch.json")
+    if _is_current_crawl_output(report_state, netuid):
+        names += (
+            "crawl", "crawl/summary.json", "crawl/activity.json", "crawl/commits.jsonl", "crawl/file_changes.jsonl",
+        )
+    versions = []
+    for name in names:
+        try:
+            versions.append(file_version((subnet_dir / name).stat()))
+        except FileNotFoundError:
+            versions.append(None)
+    return _published_row(report_state, netuid), _current_crawl_payload(report_state, netuid), versions
 
 
 def _build_subnet_overview(
@@ -558,11 +580,7 @@ def _build_subnet_overview(
     crawl_dir = subnet_dir / "crawl"
     use_crawl_output = _is_current_crawl_output(report_state, netuid)
     summary = _read_json_optional(crawl_dir / "summary.json") if use_crawl_output else None
-    score = (
-        None
-        if (subnet_dir.parents[1] / IDENTITY_RECONCILIATION_FILENAME).exists()
-        else _read_json_optional(subnet_dir / "score.json")
-    )
+    score = _published_row(report_state, netuid)
     identity_epoch = _read_json_optional(subnet_dir / "identity-epoch.json")
     activity = _activity_from_summary(summary, crawl_dir) if summary is not None else None
 
@@ -646,10 +664,10 @@ def _subnet_dir(output_dir: Path, netuid: int) -> Path:
     return subnet_dir
 
 
-def _require_current_crawl_output(output_dir: Path, netuid: int) -> None:
+def _require_current_crawl_output(output_dir: Path, netuid: int) -> ApiCrawlReportState | None:
     report_state = _crawl_report_state(output_dir)
     if _is_current_crawl_output(report_state, netuid):
-        return
+        return report_state
     current_crawl = _current_crawl_payload(report_state, netuid) or {}
     reason = current_crawl.get("reason") or current_crawl.get("status") or "not crawled in current report"
     raise ApiProblem(HTTPStatus.NOT_FOUND, f"current crawl did not produce subnet {netuid}: {reason}")
@@ -693,8 +711,34 @@ def _current_crawl_payload(
     return {"status": "no_crawl", "current": False, "reason": "not crawled in current report"}
 
 
+def _published_row(state: ApiCrawlReportState | None, netuid: int) -> dict | None:
+    return state.scores.get(netuid) if state and state.scores else None
+
+
 def _crawl_report_state(output_dir: Path) -> ApiCrawlReportState | None:
-    if (output_dir / IDENTITY_RECONCILIATION_FILENAME).exists():
+    # A refresh report describes pending work. Only the published generation
+    # decides which crawl directories and scores belong together.
+    aggregate = published_scores(output_dir)
+    if aggregate:
+        scores = {row["netuid"]: row for row in aggregate["scores"]}
+        return ApiCrawlReportState(
+            succeeded={n for n, row in scores.items() if row["status"] in {"scored", "no_crawlable_repositories"}},
+            failed_reasons={n: row.get("reason", "crawl failed") for n, row in scores.items()
+                            if row["status"] == "crawl_failed"},
+            inaccessible_reasons={},
+            attribution_reasons={n: [row.get("reason", "rejected")] for n, row in scores.items()
+                                 if row["status"] == "attribution_rejected"},
+            skipped_unresolved={n for n, row in scores.items() if row["status"] == "unresolved"},
+            scores=scores,
+        )
+    report = _read_json_optional(output_dir / "crawl-report.json")
+    if (
+        (output_dir / IDENTITY_RECONCILIATION_FILENAME).exists()
+        or (output_dir / "subnet-scores.json").exists()
+        or (output_dir / "subnet-targets.json").exists()
+        or _mapping(report).get("run_id")
+        or any((output_dir / "subnets").glob("*/identity-epoch.json"))
+    ):
         return ApiCrawlReportState(
             succeeded=set(),
             failed_reasons={},
@@ -702,7 +746,6 @@ def _crawl_report_state(output_dir: Path) -> ApiCrawlReportState | None:
             attribution_reasons={},
             skipped_unresolved=set(),
         )
-    report = _read_json_optional(output_dir / "crawl-report.json")
     if not isinstance(report, dict):
         return None
 
@@ -894,6 +937,7 @@ def _activity_from_summary(summary: object, crawl_dir: Path | None = None) -> di
             "since": history_since,
             "until": history_until,
             "calendar_span": dict(calendar_span),
+            **({"score_as_of": summary["score_as_of"]} if "score_as_of" in summary else {}),
         },
         "repositories": _repository_activity_payload(summary.get("repositories")),
         "totals": totals,
@@ -999,98 +1043,50 @@ def _code_activity_from_jsonl(
     if not file_changes_path.exists() or not commits_path.exists():
         return None
 
-    credited_change_stats: dict[tuple[str, str], dict[str, int | float]] = {}
-    credited_paths_by_commit: dict[tuple[str, str], set[str]] = {}
     skipped = _empty_skipped_activity()
-    exclusions = _credit_exclusions(crawl_dir)
-    for row in _iter_jsonl_objects(file_changes_path):
-        if not isinstance(row, dict):
-            continue
-        if not has_valid_churn_metrics(row):
-            continue
-        skipped_class = noise_change_class(row, exclusions)
-        if skipped_class is not None:
-            _add_skipped_change(skipped, row, skipped_class)
-            continue
-        commit_key = _commit_key(row)
-        path = _file_change_path(row)
-        if commit_key is not None and path is not None:
-            seen_paths = credited_paths_by_commit.setdefault(commit_key, set())
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
-            stats = credited_change_stats.setdefault(
-                commit_key,
-                {"file_changes": 0, "lines_added": 0, "lines_deleted": 0},
-            )
-            stats["file_changes"] = _number(stats.get("file_changes")) + 1
-            stats["lines_added"] = _number(stats.get("lines_added")) + max(
-                _file_change_lines_added(row),
-                0,
-            )
-            stats["lines_deleted"] = _number(stats.get("lines_deleted")) + max(
-                _file_change_lines_deleted(row),
-                0,
-            )
-
-    commits = 0
-    credited_commit_keys: set[tuple[str, str]] = set()
-    active_days: set[str] = set()
-    repo_days: set[tuple[str, str]] = set()
-    contributor_days: set[tuple[str, str, str]] = set()
-    contributors: set[str] = set()
-    seen_commits: set[tuple[str, str]] = set()
-    history_since, history_until, history_until_inclusive = _history_timestamp_window(summary)
-    for row in _iter_jsonl_objects(commits_path):
-        if not isinstance(row, dict):
-            continue
-        commit_key = _commit_key(row)
-        if commit_key is None or commit_key not in credited_change_stats or commit_key in seen_commits:
-            continue
-        authored_at = _authored_timestamp(row.get("authored_at"))
-        if authored_at is None or not _is_timestamp_in_history_range(
-            authored_at,
-            history_since,
-            history_until,
-            until_inclusive=history_until_inclusive,
-        ):
-            continue
-        seen_commits.add(commit_key)
-        credited_commit_keys.add(commit_key)
-        commits += 1
-        repo = commit_key[0]
-        contributor = _contributor_key(row)
-        contributors.add(contributor)
-        authored_day = authored_at.date().isoformat()
-        active_days.add(authored_day)
-        repo_days.add((repo, authored_day))
-        contributor_days.add((repo, authored_day, contributor))
-
-    file_changes = sum(
-        _number(credited_change_stats[commit_key].get("file_changes"))
-        for commit_key in credited_commit_keys
+    commits = credited_commits(
+        crawl_dir,
+        Window.from_summary(summary),
+        _credit_exclusions(crawl_dir),
+        on_skip=lambda row, reason: _add_skipped_change(skipped, row, reason),
     )
-    lines_added = sum(
-        _number(credited_change_stats[commit_key].get("lines_added"))
-        for commit_key in credited_commit_keys
-    )
-    lines_deleted = sum(
-        _number(credited_change_stats[commit_key].get("lines_deleted"))
-        for commit_key in credited_commit_keys
-    )
+    _merge_filtered_skips(crawl_dir, summary, skipped)
     return {
         "totals": {
-            "commits": commits,
-            "file_changes": file_changes,
-            "lines_added": lines_added,
-            "lines_deleted": lines_deleted,
-            "active_days": len(active_days),
-            "repo_days": len(repo_days),
-            "contributor_days": len(contributor_days),
-            "distinct_contributors": len(contributors),
+            "commits": len(commits),
+            "file_changes": sum(c.stats["file_changes"] for c in commits),
+            "lines_added": sum(c.stats["lines_added"] for c in commits),
+            "lines_deleted": sum(c.stats["lines_deleted"] for c in commits),
+            "active_days": len({c.day for c in commits}),
+            "repo_days": len({(c.repo, c.day) for c in commits}),
+            "contributor_days": len({(c.repo, c.day, c.contributor) for c in commits}),
+            "distinct_contributors": len({c.contributor for c in commits}),
         },
         "skipped": skipped,
     }
+
+
+def _merge_filtered_skips(crawl_dir: Path, summary: dict, skipped: dict) -> None:
+    # git-crawl's activity.filter describes its own source-like totals, even
+    # when the actual file_changes export used non_binary or all.
+    mode = summary.get("commit_changes_filtration_level")
+    if mode not in ("source_like", "non_binary"):
+        return
+    upstream = _mapping(_read_json_optional(crawl_dir / "activity.json"))
+    if (
+        upstream.get("schema_version") != GIT_CRAWL_ACTIVITY_SCHEMA_VERSION
+        or upstream.get("run_id") != summary.get("run_id")
+    ):
+        return
+    reasons = _mapping(_mapping(upstream.get("skipped")).get("by_reason"))
+    for reason, counts in reasons.items():
+        if mode == "non_binary" and reason != "binary":
+            continue
+        bucket = skipped.setdefault("by_reason", {}).setdefault(reason, _empty_skipped_activity())
+        for key in ("file_changes", "lines_added", "lines_deleted"):
+            value = _number(_mapping(counts).get(key))
+            bucket[key] += value
+            skipped[key] += value
 
 
 def _skipped_activity_from_summary(
@@ -1171,81 +1167,11 @@ def _add_skipped_change(skipped: dict[str, object], row: dict[str, object], skip
     skipped["by_reason"] = by_reason
 
 
-def _is_code_change_row(row: object, exclusions: tuple[CreditExclusion, ...] = ()) -> bool:
-    return isinstance(row, dict) and is_credited_change(row, exclusions)
-
-
 def _credit_exclusions(crawl_dir: Path) -> tuple[CreditExclusion, ...]:
     """Reviewed registry exclusions written next to this subnet's crawl output by the resolver."""
     subnet_dir = crawl_dir.parent
     netuid = int(subnet_dir.name) if subnet_dir.name.isdigit() else None
     return credit_exclusions_from_document(_read_json_optional(subnet_dir / "subnet-targets.json"), netuid)
-
-
-def _credited_commit_stats_from_file_changes(crawl_dir: Path) -> dict[tuple[str, str], dict[str, int | float]] | None:
-    file_changes_path = crawl_dir / "file_changes.jsonl"
-    if not file_changes_path.exists():
-        return None
-    credited_commit_stats: dict[tuple[str, str], dict[str, int | float]] = {}
-    credited_paths: dict[tuple[str, str], set[str]] = {}
-    exclusions = _credit_exclusions(crawl_dir)
-    for row in _iter_jsonl_objects(file_changes_path):
-        if not _is_code_change_row(row, exclusions):
-            continue
-        commit_key = _commit_key(row)
-        path = _file_change_path(row)
-        if commit_key is not None and path is not None:
-            seen_paths = credited_paths.setdefault(commit_key, set())
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
-            stats = credited_commit_stats.setdefault(
-                commit_key,
-                {"file_changes": 0, "lines_added": 0, "lines_deleted": 0},
-            )
-            stats["file_changes"] = _number(stats.get("file_changes")) + 1
-            stats["lines_added"] = _number(stats.get("lines_added")) + max(
-                _file_change_lines_added(row),
-                0,
-            )
-            stats["lines_deleted"] = _number(stats.get("lines_deleted")) + max(
-                _file_change_lines_deleted(row),
-                0,
-            )
-    return credited_commit_stats
-
-
-def _commit_key(row: dict[str, object]) -> tuple[str, str] | None:
-    repo = _text_key(row.get("repo"))
-    sha = _text_key(row.get("sha"))
-    if not sha:
-        sha = _text_key(row.get("commit_sha"))
-    if not repo or not sha:
-        return None
-    return repo, sha
-
-
-def _file_change_path(row: dict[str, object]) -> str | None:
-    path = row.get("path")
-    if not isinstance(path, str) or not path:
-        path = row.get("filename")
-    return path if isinstance(path, str) and path else None
-
-
-def _commit_row_payload(
-    row: object,
-    credited_commit_stats: dict[tuple[str, str], dict[str, int | float]],
-) -> object:
-    if not isinstance(row, dict):
-        return row
-    payload = _files_changed_row_payload(row)
-    commit_key = _commit_key(row)
-    stats = credited_commit_stats.get(commit_key) if commit_key is not None else None
-    if stats is not None:
-        payload["file_changes"] = _number(stats.get("file_changes"))
-        payload["lines_added"] = _number(stats.get("lines_added"))
-        payload["lines_deleted"] = _number(stats.get("lines_deleted"))
-    return payload
 
 
 def _file_change_row_payload(row: object) -> object:
@@ -1269,32 +1195,14 @@ def _files_changed_row_payload(row: object) -> object:
     return payload
 
 
-def _day_rows_from_code_activity(crawl_dir: Path, dataset: str) -> list[dict[str, object]] | None:
-    commits_path = crawl_dir / "commits.jsonl"
-    credited_commit_stats = _credited_commit_stats_from_file_changes(crawl_dir)
-    if credited_commit_stats is None or not commits_path.exists():
-        return None
-
+def _day_rows_from_code_activity(commits: list[Commit], dataset: str) -> list[dict[str, object]]:
     org_days: dict[str, dict[str, object]] = {}
     repo_days: dict[tuple[str, str], dict[str, object]] = {}
     contributor_days: dict[tuple[str, str, str], dict[str, object]] = {}
-    seen_commits: set[tuple[str, str]] = set()
-
-    for row in _iter_jsonl_objects(commits_path):
-        if not isinstance(row, dict):
-            continue
-        commit_key = _commit_key(row)
-        if commit_key is None or commit_key in seen_commits:
-            continue
-        stats = credited_commit_stats.get(commit_key)
-        if stats is None:
-            continue
-        seen_commits.add(commit_key)
-        authored_day = _authored_day(row.get("authored_at"))
-        if not authored_day:
-            continue
-        repo = commit_key[0]
-        contributor = _contributor_key(row)
+    for commit in commits:
+        row, stats = commit.row, commit.stats
+        repo, contributor = commit.repo, commit.contributor
+        authored_day = commit.day.isoformat()
         _add_day_metrics(
             org_days.setdefault(authored_day, _org_day_row(row, authored_day)),
             stats,
@@ -1332,7 +1240,7 @@ def _day_rows_from_code_activity(crawl_dir: Path, dataset: str) -> list[dict[str
             ),
             reverse=True,
         )
-    return None
+    raise ValueError(f"unknown day dataset: {dataset}")
 
 
 def _org_day_row(commit_row: dict[str, object], authored_day: str) -> dict[str, object]:
@@ -1396,17 +1304,12 @@ def _top_activity_from_jsonl(crawl_dir: Path | None) -> dict[str, list[dict[str,
     if not commits_path.exists() or not file_changes_path.exists():
         return None
 
-    commit_stats = _credited_commit_stats_from_file_changes(crawl_dir)
-    if commit_stats is None:
-        return None
-
+    window = Window.from_summary(_mapping(_read_json_optional(crawl_dir / "summary.json")))
+    commits = history_commits(crawl_dir, window)
     path_stats: dict[tuple[str, str, str], dict[str, object]] = {}
-    exclusions = _credit_exclusions(crawl_dir)
-    for row in _iter_jsonl_objects(file_changes_path):
-        if not _is_code_change_row(row, exclusions) or not isinstance(row, dict):
-            continue
-        repo = str(row.get("repo", ""))
-        path = str(row.get("path", ""))
+    for row in credited_changes(crawl_dir, commits, _credit_exclusions(crawl_dir)):
+        repo = row["repo"].strip()
+        path = row.get("path") or row["filename"]
         path_class = str(row.get("path_class", ""))
         key = (repo, path, path_class)
         payload = path_stats.setdefault(
@@ -1425,18 +1328,11 @@ def _top_activity_from_jsonl(crawl_dir: Path | None) -> dict[str, list[dict[str,
         payload["lines_deleted"] = _number(payload.get("lines_deleted")) + _file_change_lines_deleted(row)
 
     repo_stats: dict[str, dict[str, object]] = {}
-    seen_commits: set[tuple[str, str]] = set()
-    for row in _iter_jsonl_objects(commits_path):
-        if not isinstance(row, dict):
+    for commit in commits.values():
+        stats = commit.stats
+        if not stats["file_changes"]:
             continue
-        commit_key = _commit_key(row)
-        if commit_key is None or commit_key in seen_commits:
-            continue
-        stats = commit_stats.get(commit_key)
-        if stats is None:
-            continue
-        seen_commits.add(commit_key)
-        repo = commit_key[0]
+        repo = commit.repo
         payload = repo_stats.setdefault(
             repo,
             {"repo": repo, "commits": 0, "file_changes": 0, "lines_added": 0, "lines_deleted": 0},
@@ -1488,98 +1384,11 @@ def _round_average(value: int | float, denominator: int | float) -> float:
     return round(value / denominator, 2)
 
 
-def _iter_jsonl_objects(path: Path) -> Iterator[object]:
-    try:
-        with path.open(encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle):
-                if not line.strip():
-                    continue
-                try:
-                    yield json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise ApiProblem(
-                        HTTPStatus.INTERNAL_SERVER_ERROR,
-                        f"invalid JSONL in {path.name} at line {line_number + 1}: {exc}",
-                    ) from exc
-    except UnicodeDecodeError as exc:
-        raise ApiProblem(HTTPStatus.INTERNAL_SERVER_ERROR, f"invalid UTF-8 in {path.name}: {exc}") from exc
-    except OSError as exc:
-        raise ApiProblem(HTTPStatus.INTERNAL_SERVER_ERROR, f"could not read {path.name}: {exc}") from exc
-
-
-def _authored_day(value: object) -> str | None:
-    authored_at = _authored_timestamp(value)
-    return authored_at.date().isoformat() if authored_at is not None else None
-
-
-def _authored_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        authored_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if authored_at.tzinfo is None or authored_at.utcoffset() is None:
-            authored_at = authored_at.replace(tzinfo=UTC)
-        return authored_at.astimezone(UTC)
-    except ValueError:
-        return None
-
-
-def _history_timestamp_window(
-    summary: dict[str, object],
-) -> tuple[datetime | None, datetime, bool]:
-    since = _metadata_timestamp(summary.get("history_since"))
-    explicit_until = _metadata_timestamp(summary.get("history_until"))
-    if explicit_until is not None:
-        return since, explicit_until, True
-    now = datetime.now(UTC)
-    tomorrow = now.date() + timedelta(days=1)
-    implicit_until = datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=UTC)
-    return since, implicit_until, False
-
-
-def _metadata_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        timestamp = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-        timestamp = timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC)
-
-
-def _is_timestamp_in_history_range(
-    authored_at: datetime,
-    since: datetime | None,
-    until: datetime,
-    *,
-    until_inclusive: bool,
-) -> bool:
-    if since is not None and authored_at < since:
-        return False
-    return authored_at <= until if until_inclusive else authored_at < until
-
-
-def _contributor_key(row: dict[str, object]) -> str:
-    login = row.get("author_login")
-    if isinstance(login, str) and login.strip():
-        return f"login:{login.strip().lower()}"
-    email = row.get("author_email")
-    if isinstance(email, str) and email.strip():
-        return f"email:{email.strip().lower()}"
-    name = row.get("author_name")
-    if isinstance(name, str) and name.strip():
-        return f"name:{name.strip()}"
-    return "unknown"
-
-
 def _read_jsonl_page(
     path: Path,
     *,
     limit: int,
     offset: int,
-    row_filter: Callable[[object], bool] | None = None,
     row_transform: Callable[[object], object] | None = None,
 ) -> dict[str, object]:
     if not path.exists():
@@ -1602,8 +1411,6 @@ def _read_jsonl_page(
                         HTTPStatus.INTERNAL_SERVER_ERROR,
                         f"invalid JSONL in {path.name} at line {line_number + 1}: {exc}",
                     ) from exc
-                if row_filter is not None and not row_filter(row):
-                    continue
                 if row_index < offset:
                     row_index += 1
                     continue
@@ -1680,10 +1487,6 @@ def _file_change_lines_added(row: dict[str, object]) -> int | float:
 
 def _file_change_lines_deleted(row: dict[str, object]) -> int | float:
     return _number_from_keys(row, "deletions", "lines_deleted")
-
-
-def _text_key(value: object) -> str:
-    return value.strip() if isinstance(value, str) else ""
 
 
 if __name__ == "__main__":

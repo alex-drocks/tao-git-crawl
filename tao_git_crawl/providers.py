@@ -34,7 +34,7 @@ class JsonSubnetIdentityProvider:
 
     def fetch(self, netuids: Iterable[int] | None = None) -> Iterable[SubnetIdentityRecord]:
         wanted = _regular_subnet_netuid_set(netuids) if netuids is not None else None
-        payload = json.loads(self.path.read_text(encoding="utf-8"))
+        payload = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
         for record in records_from_json_payload(payload):
             if not is_regular_subnet_netuid(record.netuid):
                 continue
@@ -128,10 +128,19 @@ class SubstrateSubnetIdentityProvider:
         return SubstrateInterface(url=self.endpoint)
 
 
+def _unique_fields(items: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("Duplicate field in subnet JSON")
+    return fields
+
+
 def records_from_json_payload(payload: object) -> list[SubnetIdentityRecord]:
     if isinstance(payload, list):
         rows = payload
     elif isinstance(payload, dict):
+        if "subnets" in payload and "records" in payload:
+            raise ValueError("Expected a single subnet array")
         if isinstance(payload.get("subnets"), list):
             rows = payload["subnets"]
         elif isinstance(payload.get("records"), list):
@@ -144,14 +153,20 @@ def records_from_json_payload(payload: object) -> list[SubnetIdentityRecord]:
         raise ValueError("JSON payload must be an object or array")
 
     records: list[SubnetIdentityRecord] = []
+    seen = set()
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Each subnet record must be a JSON object")
         netuid = row.get("netuid", row.get("net_uid"))
         if netuid is None:
             raise ValueError("Each subnet record must include netuid")
-        identity = _identity_mapping_from_row(row)
-        records.append(SubnetIdentityRecord.from_mapping(_parse_json_netuid(netuid), identity))
+        netuid = _parse_json_netuid(netuid)
+        if "net_uid" in row and _parse_json_netuid(row["net_uid"]) != netuid:
+            raise ValueError("Conflicting netuid and net_uid")
+        if netuid in seen:
+            raise ValueError(f"Duplicate subnet netuid {netuid}")
+        seen.add(netuid)
+        records.append(SubnetIdentityRecord.from_mapping(netuid, _identity_mapping_from_row(row)))
     return records
 
 
@@ -208,7 +223,7 @@ def _identity_mapping_from_row(row: dict[str, object]) -> dict[str, object]:
             identity[field] = row[field]
     nested = row.get("subnet_identity", row.get("identity"))
     if isinstance(nested, dict):
-        identity.update(nested)
+        identity.update({field: nested[field] for field in IDENTITY_FIELDS if field in nested})
     return identity
 
 

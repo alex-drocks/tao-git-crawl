@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -9,8 +11,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 from git_crawl.github import token_from_env
 
+from .atomic_io import write_json_atomic
 from .crawler import SubnetCrawlReport, crawl_resolved_subnets
-from .identity_epochs import reconcile_identity_epochs
+from .identity_epochs import IDENTITY_RECONCILIATION_FILENAME, identity_epoch, reconcile_identity_epochs
 from .overrides import ResolverConfig, ResolverConfigError, load_resolver_config
 from .providers import (
     DEFAULT_ENDPOINT,
@@ -21,6 +24,7 @@ from .providers import (
     JsonSubnetIdentityProvider,
     SubstrateSubnetIdentityProvider,
 )
+from .publication import PREVIOUS_SUBNETS_DIRNAME, output_writer, recover_publication, verify_scores
 from .registry import (
     RegistryError,
     load_registry,
@@ -28,9 +32,11 @@ from .registry import (
 )
 from .resolver import resolve_subnets, write_resolution_outputs
 
-# `crawl` finished and published scores, but some subnets failed and were scored as
-# crawl_failed. Distinct from 1 (fatal) and 2 (argparse usage errors).
+# A complete ranking was published with explicit per-subnet failures.
 EXIT_SUBNET_FAILURES = 3
+
+# A brief RPC outage must not discard a finished crawl.
+IDENTITY_CHECK_RETRY_DELAYS = (5, 15, 30, 60)
 
 
 def _add_resolution_arguments(parser: argparse.ArgumentParser) -> None:
@@ -156,6 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="maximum repos to crawl concurrently per subnet",
     )
+    crawl.add_argument("--verify-identities", action="store_true", help=argparse.SUPPRESS)
     crawl.add_argument("--fail-fast", action="store_true", help="stop after the first subnet/repo failure")
     crawl.add_argument(
         "--commit-changes-filtration-level",
@@ -174,7 +181,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    try:
+        with output_writer(args.output_dir):
+            return _run(args)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"failed to write crawl output: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.command == "resolve":
+        live_files = ("crawl-report.json", "subnet-scores.json", IDENTITY_RECONCILIATION_FILENAME)
+        subnet_files = ("*/identity-epoch.json", "*/crawl", "*/score.json")
+        if any((args.output_dir / name).exists() for name in live_files) or any(
+            any((args.output_dir / "subnets").glob(pattern)) for pattern in subnet_files
+        ):
+            print("Refusing to resolve over crawl output. Choose a separate --output-dir.", file=sys.stderr)
+            return 1
         try:
             config = _resolver_config_from_args(args)
         except ResolverConfigError as exc:
@@ -202,6 +225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "crawl":
+        full_snapshot = args.netuid is None and args.from_json is None
         try:
             config = _resolver_config_from_args(args)
         except ResolverConfigError as exc:
@@ -213,11 +237,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - CLI boundary reports provider failures
             print(f"failed to fetch subnet identity records: {exc}", file=sys.stderr)
             return 1
+        if not full_snapshot:
+            _check_crawl_scope(args.output_dir, {record.netuid for record in records})
         try:
+            if not records:
+                raise ValueError("empty subnet identity snapshot")
+            recovered = recover_publication(args.output_dir, keep_guard=True)
             identity_events = reconcile_identity_epochs(
                 records,
                 args.output_dir,
-                full_snapshot=args.netuid is None and args.from_json is None,
+                full_snapshot=full_snapshot,
+                recovered_publication=recovered,
             )
         except Exception as exc:  # noqa: BLE001 - stale live output must not be silently retained
             print(f"failed to reconcile subnet identity epochs: {exc}", file=sys.stderr)
@@ -230,6 +260,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         written = write_resolution_outputs(document, args.output_dir)
         _load_env_file(args.env_file)
         token = token_from_env(args.token_env)
+
+        def verify_identities() -> None:
+            for delay in (*IDENTITY_CHECK_RETRY_DELAYS, None):
+                try:
+                    latest = list(provider.fetch(netuids=args.netuid))
+                    break
+                except Exception as exc:
+                    if delay is None:
+                        raise RuntimeError("could not verify identities before publication") from exc
+                    print(f"identity check failed, retrying in {delay}s: {exc}", file=sys.stderr)
+                    time.sleep(delay)
+            if {identity_epoch(r) for r in latest} != {identity_epoch(r) for r in records}:
+                write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
+                    "status": "failed", "reason": "identity changed during crawl", "identity_changed": True,
+                })
+                raise RuntimeError("identity changed during crawl")
+
         report = crawl_resolved_subnets(
             document,
             output_dir=args.output_dir,
@@ -247,6 +294,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             workers=args.workers,
             fail_fast=args.fail_fast,
             commit_changes_filtration_level=args.commit_changes_filtration_level,
+            verify_identities=verify_identities if args.verify_identities else None,
         )
         skipped_inaccessible = getattr(report, "skipped_inaccessible", [])
         skipped_attribution = getattr(report, "skipped_attribution", [])
@@ -264,13 +312,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         report_path = getattr(report, "report_path", None)
         if report_path:
             print(report_path)
-        return _crawl_exit_code(report, fail_fast=args.fail_fast)
+        exit_code = _crawl_exit_code(report, fail_fast=args.fail_fast)
+        if exit_code == 1 and verify_scores(args.output_dir) is None:
+            write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
+                "status": "failed", "reason": "crawl aborted or all crawled subnets failed",
+            })
+        return exit_code
 
-    parser.error(f"Unknown command {args.command!r}")
-    return 2
+    raise ValueError(f"Unknown command {args.command!r}")
+
+
+def _check_crawl_scope(output: Path, requested: set[int]) -> None:
+    """Check membership under the writer lock before swap recovery or registration changes."""
+    # The scores file is absent while a ranking is withheld, so the registration
+    # markers of earlier crawls also count. An interrupted swap may hold them aside.
+    subnets = output / "subnets"
+    if not subnets.exists():
+        subnets = output / PREVIOUS_SUBNETS_DIRNAME
+    known = {int(path.parent.name) for path in subnets.glob("*/identity-epoch.json") if path.parent.name.isdigit()}
+    try:
+        previous = json.loads((output / "subnet-scores.json").read_text(encoding="utf-8"))
+        known |= {row["netuid"] for row in previous["scores"]}
+    except FileNotFoundError:
+        pass
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("cannot verify existing population. Choose a separate --output-dir.") from exc
+    if known - requested:
+        raise ValueError("refusing to replace a larger population with a subset. Choose a separate --output-dir.")
 
 
 def _crawl_exit_code(report: SubnetCrawlReport, *, fail_fast: bool) -> int:
+    if getattr(report, "status", "complete") != "complete":
+        return 1
     if not report.failed:
         return 0
     # A fail-fast abort or a run where every crawled subnet failed has no trustworthy ranking.

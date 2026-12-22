@@ -1359,3 +1359,41 @@ def test_mixed_import_keeps_adapter_and_subsequent_upstream_maintenance_in_score
     assert score["raw_metrics"]["credited_lines_added"] == 25.0
     assert score["raw_metrics"]["active_days"] == 2.0
     assert score["raw_metrics"]["distinct_contributors"] == 2.0
+
+
+def test_aggregate_momentum_requires_observed_dates_inside_half_open_window(tmp_path, monkeypatch):
+    monkeypatch.setattr("tao_git_crawl.scoring._today_utc", lambda: date(2026, 12, 22))
+    document = resolve_subnets(
+        [SubnetIdentityRecord(netuid=1, github_repo="team/one")], target_label="test"
+    )
+    crawl = _write_summary(tmp_path, 1, repos_crawled=1, file_changes=1, lines_added=9,
+                           history_since="2026-11-22", history_until="2026-12-21T19:00:00-05:00")
+    _write_activity(crawl, commits=1, file_changes=1, lines_added=9, active_days=1, distinct_contributors=1)
+
+    def momentum():
+        [row] = build_score_document(document, tmp_path)["scores"]
+        assert row["raw_metrics"]["credited_lines_added"] == 9
+        return row["raw_metrics"]["momentum_30d_credited_lines_added"]
+
+    assert momentum() == 0  # an inclusive upper bound alone cannot exclude its final date
+    days = crawl / "org_days.jsonl"
+    days.write_text('{"date":"2026-12-22"}\n')
+    assert momentum() == 0
+    days.write_text('{"date":"2026-12-21"}\n')
+    assert momentum() == 9
+    days.unlink()
+    summary_path = crawl / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    summary.pop("history_until")
+    summary_path.write_text(json.dumps(summary))
+    assert momentum() == 0  # 31 possible dates, including today
+    summary["history_since"] = "2026-11-23"
+    summary_path.write_text(json.dumps(summary))
+    assert momentum() == 9
+    summary["source_like_totals"] = {"commits": 1, "active_days": 1, "file_changes": 1, "lines_added": 9}
+    (crawl / "activity.json").unlink()
+    summary_path.write_text(json.dumps(summary))
+    assert momentum() == 9
+    summary["history_until"] = "2026-12-22"
+    summary_path.write_text(json.dumps(summary))
+    assert momentum() == 0

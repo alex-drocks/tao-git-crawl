@@ -38,6 +38,10 @@ class SubnetIdentityRecord:
         registered_at = _to_positive_int(
             payload.get("registered_at", payload.get("registration_block"))
         )
+        if "registered_at" in payload and "registration_block" in payload and (
+            registered_at is None or registered_at != _to_positive_int(payload["registration_block"])
+        ):
+            raise ValueError(f"Conflicting registration blocks for subnet {netuid}")
         return cls(netuid=int(netuid), registered_at=registered_at, **values)
 
     def discovery_fields(self) -> dict[str, str]:

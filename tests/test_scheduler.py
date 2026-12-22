@@ -33,6 +33,7 @@ class TestBuildCrawlCommand:
         # sys.executable may be a full path in a venv
         assert cmd[1:4] == ["-m", "tao_git_crawl.cli", "crawl"]
         assert cmd[0].endswith("python") or cmd[0].endswith("python3")
+        assert "--verify-identities" in cmd
         assert "--network" in cmd
         assert "finney" in cmd
         assert "--output-dir" in cmd
@@ -304,7 +305,7 @@ class TestIdentityChangeDetection:
         assert sentinel["status"] == "failed"
         assert f"guarded crawl exited with status {failed_exit_code}" in sentinel["reason"]
 
-    def test_per_subnet_failures_publish_scores_without_failing_closed(self, monkeypatch, tmp_path):
+    def test_per_subnet_failures_do_not_force_a_fatal_guard_sentinel(self, monkeypatch, tmp_path):
         fingerprint = ((80, 7000000, "Current", ("acme/current", "", "", "", "")),)
         output_dir = tmp_path / "output"
         monkeypatch.setenv("TAO_CRAWL_OUTPUT_DIR", str(output_dir))

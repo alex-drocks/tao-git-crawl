@@ -76,7 +76,7 @@ def test_list_subnets_includes_summary_and_target_counts(tmp_path):
     assert subnet["subnet_name"] == "Example subnet"
     assert subnet["has_crawl"] is True
     assert subnet["has_summary"] is True
-    assert subnet["score"] == {"score": 88.5, "percentile": 95.0}
+    assert subnet["score"] is None  # A loose score.json cannot establish a population.
     assert subnet["target_count"] == 1
     assert subnet["repository_target_count"] == 0
     assert subnet["owner_target_count"] == 1
@@ -112,7 +112,7 @@ def test_list_subnets_includes_summary_and_target_counts(tmp_path):
     assert "generated_like_totals" not in subnet["summary"]
     assert "path_classes" not in subnet["summary"]
     assert "caveats" not in subnet["summary"]
-    assert subnet["summary"]["score"] == {"score": 88.5, "percentile": 95.0}
+    assert subnet["summary"]["score"] is None
 
 
 def test_get_subnet_detail_lists_files_and_endpoints(tmp_path):
@@ -271,6 +271,9 @@ def test_file_changes_dataset_only_returns_code_change_rows(tmp_path):
         ],
     )
 
+    _write_jsonl(crawl_dir / "commits.jsonl", [
+        {"repo": "owner/code", "sha": "code-a", "authored_at": "2025-01-01T00:00:00Z"}
+    ])
     payload = get_subnet_dataset(tmp_path, 94, "file-changes")
 
     assert payload["data"] == [
@@ -311,6 +314,7 @@ def test_commits_dataset_only_returns_commits_with_code_changes_when_file_change
                 "repo": "owner/code",
                 "sha": "code-a",
                 "message": "real code",
+                "authored_at": "2025-01-01T00:00:00Z",
                 "files_changed": 3,
                 "lines_added": 100,
                 "lines_deleted": 50,
@@ -327,6 +331,7 @@ def test_commits_dataset_only_returns_commits_with_code_changes_when_file_change
             "repo": "owner/code",
             "sha": "code-a",
             "message": "real code",
+            "authored_at": "2025-01-01T00:00:00Z",
             "file_changes": 1,
             "lines_added": 4,
             "lines_deleted": 2,
@@ -506,21 +511,21 @@ def test_health_does_not_parse_subnet_outputs(tmp_path):
 
 
 def test_json_read_errors_return_json_errors(tmp_path):
-    (tmp_path / "subnet-scores.json").mkdir()
+    (tmp_path / "crawl-report.json").mkdir()
 
-    response = handle_api_request(tmp_path, "/api/scores")
+    response = handle_api_request(tmp_path, "/api/crawl-report")
 
     assert response.status == HTTPStatus.INTERNAL_SERVER_ERROR
-    assert response.payload["error"].startswith("could not read subnet-scores.json:")
+    assert response.payload["error"].startswith("could not read crawl-report.json:")
 
 
-def test_handle_api_request_returns_aggregate_scores(tmp_path):
+def test_handle_api_request_withholds_unverified_aggregate(tmp_path):
     (tmp_path / "subnet-scores.json").write_text(json.dumps({"scores": [{"netuid": 1}]}), encoding="utf-8")
 
     response = handle_api_request(tmp_path, "/api/scores")
 
-    assert response.status == HTTPStatus.OK
-    assert response.payload == {"scores": [{"netuid": 1}]}
+    assert response.status == HTTPStatus.SERVICE_UNAVAILABLE
+    assert "scores" not in response.payload
 
 
 def test_routes_payload_uses_canonical_endpoint_names(tmp_path):
@@ -545,7 +550,7 @@ def test_legacy_contributors_endpoint_aliases_contributor_days(tmp_path):
     assert payload["data"] == [{"repo": "owner/code", "date": "2025-01-01", "lines_added": 10, "file_changes": 2}]
 
 
-def test_summary_endpoint_includes_score_when_available(tmp_path):
+def test_summary_endpoint_ignores_unbound_score(tmp_path):
     crawl_dir = tmp_path / "subnets" / "94" / "crawl"
     crawl_dir.mkdir(parents=True)
     (crawl_dir / "summary.json").write_text(
@@ -608,7 +613,7 @@ def test_summary_endpoint_includes_score_when_available(tmp_path):
         "run_id": "run-1",
         "ref_scope": "default-branch",
     }
-    assert payload["score"] == {"score": 42.0}
+    assert payload["score"] is None
     assert payload["totals"]["file_changes"] == 8
     assert "source_like_totals" not in payload
     assert "top_repositories_by_commits" not in payload
@@ -1144,7 +1149,7 @@ def test_api_ignores_stale_crawl_outputs_for_current_inaccessible_report_entry(t
     assert subnets[0]["has_summary"] is False
     assert subnets[0]["activity"] is None
     assert subnets[0]["summary"] is None
-    assert subnets[0]["score"]["status"] == "crawl_failed"
+    assert subnets[0]["score"] is None
     assert subnets[0]["current_crawl"]["status"] == "crawl_failed"
     assert subnets[0]["current_crawl"]["current"] is False
     assert "GitHub target inaccessible" in subnets[0]["current_crawl"]["reason"]
@@ -1204,7 +1209,7 @@ def test_api_ignores_stale_crawl_outputs_for_attribution_rejection(tmp_path):
 
     assert subnet["has_crawl"] is False
     assert subnet["activity"] is None
-    assert subnet["score"]["status"] == "attribution_rejected"
+    assert subnet["score"] is None
     assert subnet["current_crawl"] == {
         "status": "attribution_rejected",
         "current": False,
@@ -1525,16 +1530,16 @@ def test_list_subnets_reuses_overviews_until_subnet_output_changes(tmp_path, mon
         api, "_build_subnet_overview", lambda path, **kwargs: builds.append(path) or build(path, **kwargs)
     )
 
-    assert list_subnets(tmp_path)[0]["score"] == {"score": 10.0}
+    assert list_subnets(tmp_path)[0]["subnet_name"] == "Cached"
     get_subnet_detail(tmp_path, 7)["files"].append("caller-owned")
     assert "files" not in list_subnets(tmp_path)[0]
     assert len(builds) == 1
 
-    replacement = subnet_dir / "score.json.tmp"
-    replacement.write_text(json.dumps({"score": 20.0}), encoding="utf-8")
-    replacement.replace(subnet_dir / "score.json")
+    replacement = subnet_dir / "subnet-targets.json.tmp"
+    replacement.write_text(json.dumps({"targets": [{"subnet_name": "Updated"}]}), encoding="utf-8")
+    replacement.replace(subnet_dir / "subnet-targets.json")
 
-    assert list_subnets(tmp_path)[0]["score"] == {"score": 20.0}
+    assert list_subnets(tmp_path)[0]["subnet_name"] == "Updated"
     assert len(builds) == 2
 
 
@@ -1579,3 +1584,71 @@ def test_credited_repository_inventory_is_not_limited_to_top_ten(tmp_path):
     summary = get_subnet_dataset(tmp_path, 64, "summary")
     assert summary["credited_repositories"] == names
     assert [row["repo"] for row in summary["top_repositories"]] == names[:10]
+
+
+def test_all_credited_exports_use_same_utc_join_and_paginate_after_deduplication(tmp_path):
+    directory = tmp_path / "subnets/1/crawl"
+    directory.mkdir(parents=True)
+    (directory / "summary.json").write_text(json.dumps({
+        "status": "success", "history_since": "2026-11-22", "history_until": "2026-12-21T19:00:00-05:00",
+    }))
+    base = {"repo": "team/one", "sha": "a"}
+    end = {**base, "sha": "b"}
+    _write_jsonl(directory / "commits.jsonl", [
+        {**base, "authored_at": "invalid"},
+        {**base, "authored_at": "2026-11-21T23:59:59Z"},
+        {**base, "authored_at": "2026-11-21T22:00:00-02:00"},
+        {**base, "authored_at": "2026-11-23T00:00:00Z"},
+        {**end, "authored_at": "2026-12-22T00:00:00Z"},
+        {**end, "sha": "future", "authored_at": "2026-12-22T00:00:01Z"},
+    ])
+    _write_jsonl(directory / "file_changes.jsonl", [
+        {**base, "path": "a.py", "additions": 2},
+        {**base, "path": "a.py", "additions": 300},
+        {**base, "path": "bad.py", "additions": -1},
+        {**end, "sha": "future", "path": "future.py", "additions": 500},
+        {**base, "repo": "unrelated/other", "path": "orphan.py", "additions": 700},
+        {**end, "path": "b.py", "additions": 3},
+    ])
+    for dataset in ("file-changes", "commits", "repo-days", "org-days", "contributor-days"):
+        payload = get_subnet_dataset(tmp_path, 1, dataset)
+        assert len(payload["data"]) == 2
+        assert sum(r["lines_added"] for r in payload["data"]) == 5
+        page = get_subnet_dataset(tmp_path, 1, dataset, {"offset": ["1"], "limit": ["1"]})
+        assert page["data"] == payload["data"][1:]
+        assert page["pagination"]["next_offset"] is None
+    summary = get_subnet_dataset(tmp_path, 1, "summary")
+    assert summary["totals"]["lines_added"] == 5
+    assert summary["credited_repositories"] == ["team/one"]
+    assert [p["lines_added"] for p in summary["top_paths"]] == [3, 2]
+    assert {row["date"] for row in get_subnet_dataset(tmp_path, 1, "org-days")["data"]} == {
+        "2026-11-22", "2026-12-22"
+    }
+
+
+def test_upstream_skips_are_merged_once_for_the_actual_export_filter(tmp_path):
+    for level in ("source_like", "non_binary", "all"):
+        root = tmp_path / level
+        directory = root / "subnets/1/crawl"
+        directory.mkdir(parents=True)
+        (directory / "summary.json").write_text(json.dumps({"commit_changes_filtration_level": level}))
+        (directory / "activity.json").write_text(json.dumps({
+            "schema_version": "git-crawl-activity-v1",
+            "filter": {"mode": "source_like"},
+            "skipped": {"by_reason": {
+                "binary": {"file_changes": 1}, "lockfile": {"file_changes": 1, "lines_added": 20},
+            }},
+        }))
+        key = {"repo": "team/one", "sha": "a"}
+        _write_jsonl(directory / "commits.jsonl", [{**key, "authored_at": "2026-01-01T00:00:00Z"}])
+        changes = [{**key, "path": "app.py", "additions": 9}, {**key, "path": "a.log", "additions": 100}]
+        if level != "source_like":
+            changes.append({**key, "path": "yarn.lock", "additions": 20, "is_lockfile": True})
+        if level == "all":
+            changes.append({**key, "path": "a.bin", "is_binary": True})
+        _write_jsonl(directory / "file_changes.jsonl", changes)
+        activity = get_subnet_dataset(root, 1, "activity")
+        assert activity["totals"]["lines_added"] == 9
+        assert activity["skipped"]["file_changes"] == 3
+        assert activity["skipped"]["lines_added"] == 120
+        assert set(activity["skipped"]["by_reason"]) == {"artifact/data", "lockfile", "binary"}
