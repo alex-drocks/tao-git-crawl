@@ -6,6 +6,15 @@ import pytest
 from tao_git_crawl.atomic_io import write_json_atomic
 
 
+def test_write_if_absent_retains_the_first_complete_file(tmp_path):
+    path = tmp_path / "identity-reconciliation.json"
+    transaction = {"status": "publishing", "run_id": "first"}
+    write_json_atomic(path, transaction, if_absent=True)
+    write_json_atomic(path, {"status": "failed"}, if_absent=True)
+    assert json.loads(path.read_text()) == transaction
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_write_json_atomic_swaps_a_complete_file_into_place(monkeypatch, tmp_path):
     path = tmp_path / "subnet-scores.json"
     write_json_atomic(path, {"run": 1})

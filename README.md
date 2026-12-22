@@ -134,13 +134,16 @@ place while swapping the subnet tree, replacing the aggregate and marking the re
 swap, the next crawl checks the recovered registrations before making scores available again. If storage errors
 prevent verification, the scheduler keeps the files and retries the comparison on a later poll.
 
-The scheduler does not wait for the next normal interval when a crawl fails and the chain is unreachable afterwards, or
-when a failed crawl leaves an interrupted publication that hides the ranking. It crawls again at the next successful
-identity poll, even if no identity changed. If that early crawl fails the same way, the next one waits at least 30
-minutes, then twice as long each time, and never longer than the normal interval. A scheduled crawl that fails this way
-always gets one prompt retry, and a successful crawl resets the wait. An interrupted publication found at startup is
-also recovered at the first successful poll, even with `TAO_CRAWL_RUN_ON_START=false`. Other failures keep the normal
-interval, and `TAO_CRAWL_IDENTITY_CHECK_SECONDS=0` disables these early crawls.
+After a failed crawl, the scheduler tries again at the next successful identity poll if the chain was unreachable
+afterwards or if registration reconciliation or publication was interrupted. This also applies to interruptions found
+at startup, even with `TAO_CRAWL_RUN_ON_START=false`. If the scheduler cannot read the sentinel, it preserves any
+existing transaction and can still create a missing guard. If it cannot confirm that scores are hidden, it logs an
+error and schedules an early retry.
+
+If an early crawl fails the same way, the next one waits at least 30 minutes, then twice as long each time, and
+never longer than the normal interval. A scheduled crawl that fails this way always gets one prompt retry, and a
+successful crawl resets the wait. Other failures keep the normal interval. Setting
+`TAO_CRAWL_IDENTITY_CHECK_SECONDS=0` disables these early crawls.
 
 When every subnet has a final outcome, a run with both successes and explicit subnet failures publishes the
 full ranking and exits with code `3`. A persistently failing subnet can therefore stay at zero while healthy

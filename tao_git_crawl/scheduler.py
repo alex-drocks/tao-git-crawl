@@ -35,14 +35,16 @@ import subprocess
 import sys
 import time
 from datetime import UTC, date, datetime, timedelta
+from enum import Enum, auto
 from pathlib import Path
 from typing import NamedTuple
 
+from .atomic_io import write_json_atomic
 from .cli import EXIT_SUBNET_FAILURES
 from .identity_epochs import IDENTITY_RECONCILIATION_FILENAME, identity_epoch
 from .models import GITHUB_DISCOVERY_FIELDS, SubnetIdentityRecord
 from .providers import DEFAULT_NETWORK_ENDPOINTS, SubstrateSubnetIdentityProvider
-from .publication import verify_scores
+from .publication import output_writer, verify_scores
 
 logger = logging.getLogger("tao-git-crawl.scheduler")
 DEFAULT_CRAWL_WINDOW_DAYS = 365
@@ -233,29 +235,39 @@ def _wait_for_crawl_trigger(
         if latest is None:
             # Nothing to compare with after an outage except the retained ranking.
             output = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
-            if (output / "subnet-scores.json").exists():
-                matches = _matches_snapshot(output, current)
-                if matches is None:
-                    continue  # Compare with the ranking again on the next poll.
-                if not matches:
-                    logger.warning(IDENTITY_CHANGED_MESSAGE)
-                    return True, current
+            snapshot = _snapshot_state(output, current)
+            if snapshot is _Snapshot.UNREADABLE:
+                continue  # Compare with the ranking again on the next poll.
+            if snapshot is _Snapshot.MISMATCH:
+                logger.warning(IDENTITY_CHANGED_MESSAGE)
+                return True, current
         elif current != latest:
             logger.warning(IDENTITY_CHANGED_MESSAGE)
             return True, current
         latest = current
 
 
-def _matches_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> bool | None:
-    """Return None if storage errors prevent deciding whether the ranking matches."""
+class _Snapshot(Enum):
+    ABSENT = auto()
+    UNREADABLE = auto()
+    VERIFIED = auto()
+    MISMATCH = auto()
+
+
+def _snapshot_state(output: Path, fingerprint: IdentityFingerprint | None) -> _Snapshot:
+    """Retry metadata and content reads together. Only a missing aggregate proves absence."""
     for attempt in range(1, SNAPSHOT_READ_ATTEMPTS + 1):
         try:
-            return _verify_snapshot(output, fingerprint)
+            try:
+                (output / "subnet-scores.json").stat()
+            except FileNotFoundError:
+                return _Snapshot.ABSENT
+            return _Snapshot.VERIFIED if _verify_snapshot(output, fingerprint) else _Snapshot.MISMATCH
         except OSError as exc:
             logger.warning("Could not read the published ranking: %s", exc)
             if attempt < SNAPSHOT_READ_ATTEMPTS:
                 time.sleep(1)
-    return None
+    return _Snapshot.UNREADABLE
 
 
 def _verify_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> bool:
@@ -276,26 +288,39 @@ def _verify_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> b
     return True
 
 
-def _crawl_detected_identity_change(output: Path) -> bool:
-    try:
-        marker = json.loads((output / IDENTITY_RECONCILIATION_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(marker, dict) and marker.get("identity_changed") is True
+class _Marker(Enum):
+    ABSENT = auto()
+    UNREADABLE = auto()
+    PUBLISHING = auto()
+    RECONCILING = auto()
+    IDENTITY_CHANGED = auto()
+    FAILED = auto()
+
+    @property
+    def needs_recovery(self) -> bool:
+        return self in {_Marker.PUBLISHING, _Marker.RECONCILING, _Marker.UNREADABLE}
 
 
-def _publication_interrupted(output: Path) -> bool:
-    """A crawl stopped while publishing. Its ranking stays hidden until the next crawl recovers it.
-
-    An unreadable marker hides the ranking too, and may belong to such a crawl.
-    """
+def _read_marker(output: Path) -> _Marker:
+    """Read once per decision. An I/O error proves neither presence nor absence."""
     try:
         marker = json.loads((output / IDENTITY_RECONCILIATION_FILENAME).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return False
-    except (OSError, ValueError):
-        return True
-    return isinstance(marker, dict) and marker.get("status") == "publishing"
+        return _Marker.ABSENT
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not read the identity reconciliation marker: %s", exc)
+        return _Marker.UNREADABLE
+    match marker:
+        case {"status": "publishing"}:
+            return _Marker.PUBLISHING
+        case {"status": "in_progress"}:
+            return _Marker.RECONCILING
+        case {"status": "failed", "identity_changed": True}:
+            return _Marker.IDENTITY_CHANGED
+        case {"status": "failed"}:
+            return _Marker.FAILED
+        case _:
+            return _Marker.UNREADABLE
 
 
 def _run_crawl_with_identity_guard(
@@ -305,8 +330,7 @@ def _run_crawl_with_identity_guard(
     """Run until attribution is stable, then fail closed after a bounded number of attempts.
 
     Return the exit code, the identities to compare later polls with, and whether
-    a crawl is owed: this one failed, and either the chain was unreachable
-    afterwards or an interrupted publication still hides the ranking.
+    a crawl is owed after a chain outage, interrupted publication or failed guard write.
     """
     before = baseline if baseline is not None else _fetch_live_identity_fingerprint_safely()
     exit_code = 1
@@ -314,59 +338,51 @@ def _run_crawl_with_identity_guard(
     after = before
     output = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
     for attempt in range(1, MAX_IDENTITY_GUARD_RUNS + 1):
-        if (
-            before is not None
-            and (output / "subnet-scores.json").exists()
-            and _matches_snapshot(output, before) is False
-        ):
-            _write_identity_guard_failure("published population or identity changed")
+        mismatch = before is not None and _snapshot_state(output, before) is _Snapshot.MISMATCH
+        if mismatch and not _write_identity_guard_failure("published population or identity changed"):
+            return 1, before, True
         exit_code = run_crawl(log_dir)
         observed_after = _fetch_live_identity_fingerprint_safely()
-        owed = exit_code not in COMPLETED_CRAWL_EXIT_CODES and (
-            observed_after is None or _publication_interrupted(output)
-        )
-        # The CLI takes its own snapshots. It can see a different population
-        # or attribution even when the scheduler's two polls happen to agree.
-        published = (output / "subnet-scores.json").exists()
+        failed = exit_code not in COMPLETED_CRAWL_EXIT_CODES
+        marker = _read_marker(output) if failed else _Marker.ABSENT
+        owed = failed and (observed_after is None or marker.needs_recovery)
         # An unreachable chain says nothing about a change. Fall back to the last
         # known identities, or to the snapshot's own bindings if there are none.
         known = observed_after if observed_after is not None else before
-        verified = published and _matches_snapshot(output, known)
-        detected = exit_code not in COMPLETED_CRAWL_EXIT_CODES and _crawl_detected_identity_change(output)
+        snapshot = _snapshot_state(output, known)
+        # The CLI can see a different attribution even when the two polls agree.
+        detected = marker is _Marker.IDENTITY_CHANGED
         changed = detected or (
             observed_after is not None
             and (
                 (before is not None and observed_after != before)
-                or (exit_code in COMPLETED_CRAWL_EXIT_CODES and published and verified is False)
+                or (not failed and snapshot is _Snapshot.MISMATCH)
             )
         )
-        if not changed and verified is None:
+        if not changed and snapshot is _Snapshot.UNREADABLE:
             # Do not retire the ranking or adopt an unverified baseline.
             # The next live poll must compare against the files again.
             return exit_code, None, owed
-        if not changed and exit_code not in COMPLETED_CRAWL_EXIT_CODES:
-            if verified:
+        if not changed and failed:
+            if snapshot is _Snapshot.VERIFIED:
                 logger.warning(
                     "Crawl failed. Retaining the verified snapshot: %s.",
                     "identities are unchanged" if observed_after is not None else "live identities are unavailable",
                 )
                 return exit_code, known, owed
-            reason = (
-                f"guarded crawl exited with status {exit_code}; "
-                "score publication is disabled until a successful crawl completes"
-            )
-            logger.error(reason)
-            _write_identity_guard_failure(reason)
-            return exit_code, known, owed
+            reason = f"guarded crawl exited with status {exit_code}"
+            guarded = _write_identity_guard_failure(reason, level=logging.ERROR)
+            return exit_code, known, owed or not guarded
         if not changed:
             # The crawl verified its own identities, which can be newer than the last
             # poll. Without a poll to settle it, compare the next one with the ranking.
-            unsettled = observed_after is None and published and not verified
+            unsettled = observed_after is None and snapshot is _Snapshot.MISMATCH
             return exit_code, None if unsettled else known, owed
-        if detected or (published and verified is False):
-            _write_identity_guard_failure("subnet identity changed during crawl")
         after = known
         if attempt < MAX_IDENTITY_GUARD_RUNS:
+            must_hide = detected or snapshot is _Snapshot.MISMATCH
+            if must_hide and not _write_identity_guard_failure("subnet identity changed during crawl"):
+                return 1, known, True
             logger.warning(
                 "Subnet identity changed during crawl; starting immediate reconciliation crawl %d/%d",
                 attempt + 1,
@@ -375,39 +391,36 @@ def _run_crawl_with_identity_guard(
             before = known
             continue
 
-        reason = (
-            "subnet identity changed during every bounded reconciliation crawl; "
-            "score publication is disabled until a stable crawl succeeds"
+        guarded = _write_identity_guard_failure(
+            "subnet identity changed during every bounded reconciliation crawl", level=logging.ERROR
         )
-        logger.error(reason)
-        _write_identity_guard_failure(reason)
-        return 1, after, owed
+        return 1, after, owed or not guarded
     return exit_code, after, owed
 
 
-def _write_identity_guard_failure(reason: str) -> None:
+def _write_identity_guard_failure(reason: str, *, level: int = logging.WARNING) -> bool:
+    """Confirm a guard is in place, preserving the CLI's recovery information."""
     output_dir = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    sentinel = output_dir / IDENTITY_RECONCILIATION_FILENAME
-    # Keep the transaction marker for restart recovery after an interrupted swap.
-    # Without a marker, always write one: the ranking must be hidden from here on.
-    if sentinel.exists() and _publication_interrupted(output_dir):
-        return
-    temporary = sentinel.with_name(f".{sentinel.name}.tmp")
-    temporary.write_text(
-        json.dumps(
-            {
-                "status": "failed",
-                "detected_at": datetime.now(UTC).isoformat(),
-                "reason": reason,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(sentinel)
+    try:
+        with output_writer(output_dir):
+            marker = _read_marker(output_dir)
+            if marker not in {_Marker.PUBLISHING, _Marker.RECONCILING}:
+                # Install a missing guard even when lookup failed. Only replace a
+                # known failure, e.g. to consume the CLI's identity change.
+                write_json_atomic(
+                    output_dir / IDENTITY_RECONCILIATION_FILENAME,
+                    {
+                        "status": "failed",
+                        "detected_at": datetime.now(UTC).isoformat(),
+                        "reason": reason,
+                    },
+                    if_absent=marker in {_Marker.ABSENT, _Marker.UNREADABLE},
+                )
+    except OSError as exc:
+        logger.error("Could not confirm that scores are hidden (%s). Will retry: %s", reason, exc)
+        return False
+    logger.log(level, "%s. Score publication is disabled until reconciliation.", reason)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -474,9 +487,9 @@ def main() -> int:  # noqa: D401
     )
 
     # A previous process may have left its ranking hidden.
-    interrupted = identity_check_interval > 0 and _publication_interrupted(
+    interrupted = identity_check_interval > 0 and _read_marker(
         Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
-    )
+    ).needs_recovery
     owed_crawl = _OwedCrawl() if interrupted else None
     if run_on_start:
         if identity_check_interval > 0:

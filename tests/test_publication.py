@@ -460,7 +460,7 @@ def test_scheduler_checks_published_identity_even_if_both_polls_match(run, monke
     monkeypatch.setattr(scheduler, "run_crawl", crawl)
     assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (3, current, False)
     assert attempts == [3, 3]
-    assert scheduler._matches_snapshot(run.output, current)
+    assert scheduler._snapshot_state(run.output, current) is scheduler._Snapshot.VERIFIED
     assert_failed_row(run.output, 2, "offline failure")
 
 
@@ -607,10 +607,16 @@ def test_first_poll_after_outage_is_compared_with_the_retained_ranking(run, monk
     monkeypatch.setattr(scheduler.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
     if first_read_unknown:
-        matches = scheduler._matches_snapshot
-        monkeypatch.setattr(scheduler, "_matches_snapshot", lambda *args: None if clock[0] == 900 else matches(*args))
+        stat = Path.stat
+
+        def flaky_stat(self, *args, **kwargs):
+            if self == run.output / "subnet-scores.json" and clock[0] < 1800:
+                raise OSError("ranking metadata unavailable")
+            return stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", flaky_stat)
     assert scheduler._wait_for_crawl_trigger(3600, 900, None) == (changed, current)
-    first_readable_poll = 1800 if first_read_unknown else 900
+    first_readable_poll = 1800 + scheduler.SNAPSHOT_READ_ATTEMPTS - 1 if first_read_unknown else 900
     assert clock[0] == (first_readable_poll if changed else 3600)
 
 
@@ -788,7 +794,7 @@ def test_guard_bounds_retries_when_every_crawl_sees_a_change(run, monkeypatch, t
     assert attempts == [1, 1, 1] and result == (1, current, False)
     get(run.output, "/api/scores", 503)
     # The final marker must not make a later unrelated failure look like a change.
-    assert not scheduler._crawl_detected_identity_change(run.output)
+    assert not read(run.output / "identity-reconciliation.json").get("identity_changed")
 
 
 @pytest.mark.parametrize("settles_on", ["published", "previous"])
@@ -1077,8 +1083,8 @@ def test_scheduler_recrawls_soon_when_the_final_report_cannot_be_saved(
     assert_snapshot(run.output, run.lines)
 
 
-def interrupt_publication(run, monkeypatch):
-    """Kill a crawl after it committed its ranking and before it made the ranking visible."""
+def interrupt_before_marker_removal(run, monkeypatch):
+    """Stop at the end of registration reconciliation or publication, whichever happens first."""
     unlink = Path.unlink
 
     def killed(self, *args, **kwargs):
@@ -1093,13 +1099,15 @@ def interrupt_publication(run, monkeypatch):
     get(run.output, "/api/scores", 503)
 
 
-@pytest.mark.parametrize("interrupted", [True, False])
+@pytest.mark.parametrize("interrupted", ["publishing", "in_progress", None])
 def test_restart_without_an_immediate_run_still_restores_an_interrupted_publication(
     run, monkeypatch, tmp_path, interrupted
 ):
-    assert run.invoke() == 0
+    if interrupted != "in_progress":
+        assert run.invoke() == 0
     if interrupted:
-        interrupt_publication(run, monkeypatch)
+        interrupt_before_marker_removal(run, monkeypatch)
+        assert read(run.output / "identity-reconciliation.json")["status"] == interrupted
     crawls = schedule(run, monkeypatch, tmp_path, lambda now: True, 30 * HOUR, run_on_start=False)
     assert [(crawl[0], *crawl[2:]) for crawl in crawls][:1] == [(900 if interrupted else 24 * HOUR, 0, 200)]
     assert_snapshot(run.output, run.lines)
@@ -1111,7 +1119,7 @@ def test_scheduler_restores_an_interrupted_publication_soon_after_an_outage(
     run, monkeypatch, tmp_path, caplog, known_baseline, long_outage
 ):
     assert run.invoke() == 0
-    interrupt_publication(run, monkeypatch)
+    interrupt_before_marker_removal(run, monkeypatch)
     reads = []
 
     def reachable(now):
@@ -1150,5 +1158,117 @@ def test_new_registration_hides_the_old_ranking_before_the_crawl(run, monkeypatc
     monkeypatch.setattr(Path, "read_text", flaky)
     monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
     monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (0, current, False)
+    assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
+
+
+@pytest.mark.parametrize("fault", ["none", "read", "stat", "both"])
+def test_interrupted_first_publication_survives_marker_io_errors(run, monkeypatch, tmp_path, fault):
+    # The new tree is in place but there is no aggregate to verify on a cold start.
+    marker = run.output / "identity-reconciliation.json"
+    scores = run.output / "subnet-scores.json"
+    replace = Path.replace
+
+    def interrupt(self, target):
+        if target == scores:
+            raise KeyboardInterrupt
+        return replace(self, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            run.invoke()
+    transaction = read(marker)
+    assert transaction["status"] == "publishing" and not scores.exists()
+    current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: -9)
+
+    with monkeypatch.context() as patch:
+        fail_file_io(patch, marker, fault)
+        assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (-9, current, True)
+
+    assert read(marker) == transaction
+    get(run.output, "/api/scores", 503)
+    assert run.invoke() == 0
+    assert_snapshot(run.output, run.lines)
+
+
+def fail_file_io(patch, path, fault):
+    def failing(operation):
+        def wrapped(self, *args, **kwargs):
+            if self == path:
+                raise OSError("file unavailable")
+            return operation(self, *args, **kwargs)
+
+        return wrapped
+
+    if fault in {"read", "both"}:
+        patch.setattr(Path, "read_text", failing(Path.read_text))
+    if fault in {"stat", "both"}:
+        patch.setattr(Path, "stat", failing(Path.stat))
+
+
+@pytest.mark.parametrize("fault", ["none", "read", "stat", "both"])
+def test_guard_creation_with_missing_marker_during_io_errors(run, monkeypatch, fault):
+    assert run.invoke() == 0
+    marker = run.output / "identity-reconciliation.json"
+    assert not marker.exists()
+    with monkeypatch.context() as patch:
+        fail_file_io(patch, marker, fault)
+        scheduler._write_identity_guard_failure("registration changed")
+    assert read(marker)["status"] == "failed"
+    get(run.output, "/api/scores", 503)
+
+
+def test_ranking_stat_error_does_not_retire_scores_or_set_a_baseline(run, monkeypatch, tmp_path):
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: 1)
+    monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: None)
+    with monkeypatch.context() as patch:
+        fail_file_io(patch, run.output / "subnet-scores.json", "stat")
+        assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (1, None, False)
+    assert assert_snapshot(run.output, run.lines) == old
+
+
+@pytest.mark.parametrize("failure", ["locked", "disk_full"])
+def test_guard_write_failure_is_logged_and_retried(run, monkeypatch, tmp_path, caplog, failure):
+    current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: 1)
+
+    def full(*args, **kwargs):
+        raise OSError("no space left on device")
+
+    if failure == "locked":
+        with publication.output_writer(run.output):
+            outcome = scheduler._run_crawl_with_identity_guard(tmp_path, current)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(scheduler, "write_json_atomic", full)
+            outcome = scheduler._run_crawl_with_identity_guard(tmp_path, current)
+    assert outcome == (1, current, True)
+    assert "Could not confirm" in caplog.text
+    assert not (run.output / "identity-reconciliation.json").exists()
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (1, current, False)
+    assert read(run.output / "identity-reconciliation.json")["status"] == "failed"
+
+
+def test_changed_registration_waits_for_writer_then_hides_scores_before_crawl(run, monkeypatch, tmp_path):
+    assert run.invoke() == 0
+    replacement = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+    current = scheduler._identity_fingerprint(list(map_rows(run, replacement)))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+
+    def crawl(log_dir):
+        get(run.output, "/api/scores", 503)
+        return run.invoke("--verify-identities", rows=replacement)
+
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    with publication.output_writer(run.output):
+        assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (1, current, True)
     assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (0, current, False)
     assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
