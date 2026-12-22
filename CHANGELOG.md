@@ -16,6 +16,7 @@ Move entries into a dated version section when cutting the next tag.
   stale or missing for up to 24 hours. Repeated early crawls back off from 30 minutes up to the normal interval.
 - Recover soon from a publication that was interrupted or could not save its final report. The ranking was hidden with
   `503` until the next scheduled crawl. It still stays hidden until its registrations are checked.
+- Keep the scheduler running when `identity-reconciliation.json` cannot be read, and retry the crawl soon.
 
 ## [2.6.0] - 2026-12-22
 

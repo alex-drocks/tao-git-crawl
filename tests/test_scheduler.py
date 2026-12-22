@@ -439,9 +439,10 @@ class TestSchedulerMain:
         [
             # A chain that fails during every crawl but answers in between must not cause a crawl per poll.
             pytest.param(
-                [(1, False)] * 10,
+                # Then each scheduled crawl gets one prompt retry.
+                [(1, False)] * 13,
                 900,
-                [900, 1800, 3600, 7200, 14400, 28800, 57600, 86400, 86400],
+                [900, 1800, 3600, 7200, 14400, 28800, 57600, 86400, 900, 86400, 900, 86400],
                 id="flapping_chain_backs_off",
             ),
             pytest.param(
@@ -466,6 +467,27 @@ class TestSchedulerMain:
             monkeypatch, tmp_path, [(1, False)] * 4 + [(0, True)], 900, lambda elapsed: elapsed >= 3 * 86400 + 3600
         )
         assert gaps == [86400, 86400, 86400, 3600]
+
+    @pytest.mark.parametrize("early_gaps", [[900, 1800], [900, 1800, 3600, 7200, 14400, 28800, 57600]])
+    def test_earlier_backoff_does_not_delay_the_recovery_from_a_long_outage(self, monkeypatch, tmp_path, early_gaps):
+        # Early crawls fail first. The chain then goes down until just after the next scheduled crawl.
+        last_early = sum(early_gaps)
+        gaps = self._gaps(
+            monkeypatch,
+            tmp_path,
+            [(1, False)] * (len(early_gaps) + 2) + [(0, True)],
+            900,
+            lambda elapsed: elapsed <= last_early or elapsed > last_early + 86400,
+        )
+        assert gaps == [*early_gaps, 86400, 900]
+
+    def test_poll_at_the_deadline_starts_a_scheduled_crawl(self, monkeypatch, tmp_path, caplog):
+        gaps = self._gaps(
+            monkeypatch, tmp_path, [(1, False)] * 2 + [(0, True)], 900, lambda elapsed: elapsed >= 86400
+        )
+        # A scheduled crawl does not use up the prompt retry.
+        assert gaps == [86400, 900]
+        assert caplog.text.count("before the normal interval") == 1
 
     @staticmethod
     def _gaps(monkeypatch, tmp_path, crawls, identity_check, reachable_while_idle):

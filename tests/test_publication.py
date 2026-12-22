@@ -973,7 +973,7 @@ def test_live_restart_keeps_recovered_tree_hidden_until_identity_reconciliation(
     assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
 
 
-def schedule(run, monkeypatch, tmp_path, reachable, until):
+def schedule(run, monkeypatch, tmp_path, reachable, until, *, run_on_start=True):
     """Run the real scheduler loop and CLI on a fake clock. Each subnet takes 10 minutes to crawl.
 
     Return the time each crawl started and ended, and the API status after it.
@@ -1000,7 +1000,8 @@ def schedule(run, monkeypatch, tmp_path, reachable, until):
 
     monkeypatch.setenv("GITHUB_TOKEN", "fake-token")
     monkeypatch.setenv("TAO_CRAWL_LOG_DIR", str(tmp_path / "logs"))
-    for name in ("INTERVAL_SECONDS", "IDENTITY_CHECK_SECONDS", "RUN_ON_START"):
+    monkeypatch.setenv("TAO_CRAWL_RUN_ON_START", str(run_on_start))
+    for name in ("INTERVAL_SECONDS", "IDENTITY_CHECK_SECONDS"):
         monkeypatch.delenv(f"TAO_CRAWL_{name}", raising=False)
     run.fixture.write_text(json.dumps(ROWS))
     run.watch = lambda n: advance(600)
@@ -1037,17 +1038,27 @@ def test_scheduler_recrawls_soon_after_a_chain_outage(run, monkeypatch, tmp_path
     assert regular[0] == recovered[1] + 24 * HOUR
 
 
-@pytest.mark.parametrize("full_disk_crawls", [1, 3])
+@pytest.mark.parametrize(("full_disk_crawls", "unreadable_marker"), [(1, False), (3, False), (1, True)])
 def test_scheduler_recrawls_soon_when_the_final_report_cannot_be_saved(
-    run, monkeypatch, tmp_path, caplog, full_disk_crawls
+    run, monkeypatch, tmp_path, caplog, full_disk_crawls, unreadable_marker
 ):
     assert run.invoke() == 0
     run.lines[1] = 700
     write, invoke_cli, runs = crawler.write_json_atomic, run.invoke, []
+    read_text, unreadable = Path.read_text, []
 
     def invoke(*args, **kwargs):
         runs.append(1)
-        return invoke_cli(*args, **kwargs)
+        unreadable.clear()
+        code = invoke_cli(*args, **kwargs)
+        if unreadable_marker and len(runs) == 1:
+            unreadable.append(run.output / "identity-reconciliation.json")
+        return code
+
+    def flaky_read(self, *args, **kwargs):
+        if self in unreadable:
+            raise OSError("storage unavailable")
+        return read_text(self, *args, **kwargs)
 
     def full_disk(path, payload):
         if path == run.output / "crawl-report.json" and payload["complete"] and len(runs) <= full_disk_crawls:
@@ -1055,6 +1066,7 @@ def test_scheduler_recrawls_soon_when_the_final_report_cannot_be_saved(
         write(path, payload)
 
     run.invoke = invoke
+    monkeypatch.setattr(Path, "read_text", flaky_read)
     monkeypatch.setattr(crawler, "write_json_atomic", full_disk)
     monkeypatch.setattr(publication, "write_json_atomic", full_disk)
     crawls = schedule(run, monkeypatch, tmp_path, lambda now: True, 12 * HOUR)
@@ -1065,12 +1077,8 @@ def test_scheduler_recrawls_soon_when_the_final_report_cannot_be_saved(
     assert_snapshot(run.output, run.lines)
 
 
-@pytest.mark.parametrize("known_baseline", [True, False])
-@pytest.mark.parametrize("long_outage", [True, False])
-def test_scheduler_restores_an_interrupted_publication_soon_after_an_outage(
-    run, monkeypatch, tmp_path, caplog, known_baseline, long_outage
-):
-    assert run.invoke() == 0
+def interrupt_publication(run, monkeypatch):
+    """Kill a crawl after it committed its ranking and before it made the ranking visible."""
     unlink = Path.unlink
 
     def killed(self, *args, **kwargs):
@@ -1084,6 +1092,26 @@ def test_scheduler_restores_an_interrupted_publication_soon_after_an_outage(
             run.invoke()
     get(run.output, "/api/scores", 503)
 
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_restart_without_an_immediate_run_still_restores_an_interrupted_publication(
+    run, monkeypatch, tmp_path, interrupted
+):
+    assert run.invoke() == 0
+    if interrupted:
+        interrupt_publication(run, monkeypatch)
+    crawls = schedule(run, monkeypatch, tmp_path, lambda now: True, 30 * HOUR, run_on_start=False)
+    assert [(crawl[0], *crawl[2:]) for crawl in crawls][:1] == [(900 if interrupted else 24 * HOUR, 0, 200)]
+    assert_snapshot(run.output, run.lines)
+
+
+@pytest.mark.parametrize("known_baseline", [True, False])
+@pytest.mark.parametrize("long_outage", [True, False])
+def test_scheduler_restores_an_interrupted_publication_soon_after_an_outage(
+    run, monkeypatch, tmp_path, caplog, known_baseline, long_outage
+):
+    assert run.invoke() == 0
+    interrupt_publication(run, monkeypatch)
     reads = []
 
     def reachable(now):

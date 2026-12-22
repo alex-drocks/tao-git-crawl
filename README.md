@@ -137,8 +137,10 @@ prevent verification, the scheduler keeps the files and retries the comparison o
 The scheduler does not wait for the next normal interval when a crawl fails and the chain is unreachable afterwards, or
 when a failed crawl leaves an interrupted publication that hides the ranking. It crawls again at the next successful
 identity poll, even if no identity changed. If that early crawl fails the same way, the next one waits at least 30
-minutes, then twice as long each time, and never longer than the normal interval. A successful crawl resets the wait.
-Other failures keep the normal interval, and `TAO_CRAWL_IDENTITY_CHECK_SECONDS=0` disables these early crawls.
+minutes, then twice as long each time, and never longer than the normal interval. A scheduled crawl that fails this way
+always gets one prompt retry, and a successful crawl resets the wait. An interrupted publication found at startup is
+also recovered at the first successful poll, even with `TAO_CRAWL_RUN_ON_START=false`. Other failures keep the normal
+interval, and `TAO_CRAWL_IDENTITY_CHECK_SECONDS=0` disables these early crawls.
 
 When every subnet has a final outcome, a run with both successes and explicit subnet failures publishes the
 full ranking and exits with code `3`. A persistently failing subnet can therefore stay at zero while healthy

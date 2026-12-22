@@ -36,6 +36,7 @@ import sys
 import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 from .cli import EXIT_SUBNET_FAILURES
 from .identity_epochs import IDENTITY_RECONCILIATION_FILENAME, identity_epoch
@@ -47,8 +48,7 @@ logger = logging.getLogger("tao-git-crawl.scheduler")
 DEFAULT_CRAWL_WINDOW_DAYS = 365
 DEFAULT_IDENTITY_CHECK_SECONDS = 900
 MAX_IDENTITY_GUARD_RUNS = 3
-# An owed crawl first runs at the next successful identity poll. Crawls are
-# expensive, so each early one that also fails doubles the wait from here.
+# Crawls are expensive. Each early one that fails doubles the wait from here.
 OWED_CRAWL_BACKOFF_SECONDS = 1800
 SNAPSHOT_READ_ATTEMPTS = 3
 # Exit 3 also publishes a complete generation and participates in identity retries.
@@ -205,6 +205,7 @@ def _wait_for_crawl_trigger(
     """Wait for the normal deadline, or return early when a crawl is owed or subnet identity changes.
 
     An owed crawl starts at the first successful poll after owed_delay seconds.
+    The first value tells whether the crawl is early.
     """
     started = time.monotonic()
     deadline = started + interval
@@ -224,8 +225,10 @@ def _wait_for_crawl_trigger(
         current = _fetch_live_identity_fingerprint_safely()
         if current is None:
             continue
+        if time.monotonic() >= deadline:
+            return False, current
         if owed_delay is not None and time.monotonic() - started >= owed_delay:
-            logger.warning("Retrying the failed crawl before the normal interval")
+            logger.warning("The last crawl failed or was interrupted; retrying before the normal interval")
             return True, current
         if latest is None:
             # Nothing to compare with after an outage except the retained ranking.
@@ -273,21 +276,26 @@ def _verify_snapshot(output: Path, fingerprint: IdentityFingerprint | None) -> b
     return True
 
 
-def _reconciliation_marker(output: Path) -> dict:
+def _crawl_detected_identity_change(output: Path) -> bool:
     try:
         marker = json.loads((output / IDENTITY_RECONCILIATION_FILENAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    return marker if isinstance(marker, dict) else {}
-
-
-def _crawl_detected_identity_change(output: Path) -> bool:
-    return _reconciliation_marker(output).get("identity_changed") is True
+        return False
+    return isinstance(marker, dict) and marker.get("identity_changed") is True
 
 
 def _publication_interrupted(output: Path) -> bool:
-    """A crawl stopped while publishing. Its ranking stays hidden until the next crawl recovers it."""
-    return _reconciliation_marker(output).get("status") == "publishing"
+    """A crawl stopped while publishing. Its ranking stays hidden until the next crawl recovers it.
+
+    An unreadable marker hides the ranking too, and may belong to such a crawl.
+    """
+    try:
+        marker = json.loads((output / IDENTITY_RECONCILIATION_FILENAME).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return isinstance(marker, dict) and marker.get("status") == "publishing"
 
 
 def _run_crawl_with_identity_guard(
@@ -382,7 +390,7 @@ def _write_identity_guard_failure(reason: str) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     sentinel = output_dir / IDENTITY_RECONCILIATION_FILENAME
     # Keep the transaction marker for restart recovery after an interrupted swap.
-    if sentinel.exists() and json.loads(sentinel.read_text(encoding="utf-8")).get("status") == "publishing":
+    if _publication_interrupted(output_dir):
         return
     temporary = sentinel.with_name(f".{sentinel.name}.tmp")
     temporary.write_text(
@@ -405,17 +413,26 @@ def _write_identity_guard_failure(reason: str) -> None:
 # Scheduler loop
 # ---------------------------------------------------------------------------
 
-def _next_owed_delay(owed_delay: int | None, *, owed: bool, early: bool) -> int | None:
-    """Return the minimum wait before the next owed crawl, or None if no crawl is owed.
+class _OwedCrawl(NamedTuple):
+    """A crawl to start at the first successful poll after delay seconds."""
 
-    Only early crawls lengthen it. Scheduled crawls during a long outage must
-    not delay the recovery once the chain is back.
+    delay: int = 0
+    backoff: int = OWED_CRAWL_BACKOFF_SECONDS  # The next delay if this early crawl fails as well.
+
+
+def _next_owed_crawl(previous: _OwedCrawl | None, *, owed: bool, early: bool) -> _OwedCrawl | None:
+    """Back off after early crawls, but always give a scheduled crawl one prompt retry.
+
+    A long outage must not delay the recovery because of earlier failures. Keeping
+    the backoff limits a flapping chain to one extra crawl per normal interval.
     """
     if not owed:
         return None
-    if owed_delay is None:
-        return 0
-    return max(OWED_CRAWL_BACKOFF_SECONDS, owed_delay * 2) if early else owed_delay
+    if previous is None:
+        return _OwedCrawl()
+    if early:
+        return _OwedCrawl(delay=previous.backoff, backoff=previous.backoff * 2)
+    return previous._replace(delay=0)
 
 
 def main() -> int:  # noqa: D401
@@ -455,11 +472,15 @@ def main() -> int:  # noqa: D401
         _fetch_live_identity_fingerprint_safely() if identity_check_interval > 0 else None
     )
 
-    owed_delay = None
+    # A previous process may have left its ranking hidden.
+    interrupted = identity_check_interval > 0 and _publication_interrupted(
+        Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
+    )
+    owed_crawl = _OwedCrawl() if interrupted else None
     if run_on_start:
         if identity_check_interval > 0:
             _, identity_fingerprint, owed = _run_crawl_with_identity_guard(log_dir, identity_fingerprint)
-            owed_delay = _next_owed_delay(owed_delay, owed=owed, early=False)
+            owed_crawl = _next_owed_crawl(owed_crawl, owed=owed, early=False)
         else:
             run_crawl(log_dir)
 
@@ -470,11 +491,11 @@ def main() -> int:  # noqa: D401
             interval,
             identity_check_interval,
             identity_fingerprint,
-            owed_delay,
+            owed_crawl.delay if owed_crawl else None,
         )
         if identity_check_interval > 0:
             _, identity_fingerprint, owed = _run_crawl_with_identity_guard(log_dir, observed_fingerprint)
-            owed_delay = _next_owed_delay(owed_delay, owed=owed, early=early)
+            owed_crawl = _next_owed_crawl(owed_crawl, owed=owed, early=early)
         else:
             run_crawl(log_dir)
 
