@@ -395,14 +395,22 @@
       "note": "REAX SN92 miner lifecycle CLI and Decision Models LLM provider-selection/client gateway tooling linked from the official product documentation; auto-model-router is the declared REAX mirror of fstandhartinger/auto-model-router. Retain the on-chain subnet code."
     },
     "94": {
-      "replace": false,
+      "replace": true,
       "targets": [
         {
           "kind": "repository",
-          "url": "https://github.com/cathedralai/cathedral-desktop"
+          "url": "https://github.com/cathedralai/cathedral-validator"
+        },
+        {
+          "kind": "repository",
+          "url": "https://github.com/cathedralai/cathedral-miner"
+        },
+        {
+          "kind": "repository",
+          "url": "https://github.com/cathedralai/cathedral-escape"
         }
       ],
-      "note": "Cathedral SN94 desktop client and attested-stream reference tooling, linked by the official desktop guest fingerprint guide and integrated by the current sandbox desktop template. The guest remains a public test build; retain the on-chain sandbox source."
+      "note": "Cathedral SN94 validator, miner and escape-room challenge, each identified as SN94 in its README. The on-chain cathedral-sandbox link and the earlier cathedral-desktop entry return 404 as of 2026-12-22; do not expand the owner, which also holds retired SN39 code and unrelated tools."
     },
     "100": {
       "replace": true,
@@ -503,6 +511,16 @@
       ],
       "note": "Ditto keeps on-chain owner targets; only the vendored third-party skill is excluded from credit"
     },
+    "126": {
+      "replace": true,
+      "targets": [
+        {
+          "kind": "repository",
+          "url": "https://github.com/attelierai/attelier_subnet"
+        }
+      ],
+      "note": "Attelier SN126 subnet code, linked by attelier.ai. The on-chain link misspells it as attelierai_subnet and returns 404."
+    },
     "127": {
       "replace": false,
       "targets": [
@@ -522,6 +540,16 @@
         }
       ],
       "note": "ByteLeap SN128 validator component of the same miner/validator/worker architecture documented by the on-chain miner repository."
+    },
+    "140": {
+      "replace": true,
+      "targets": [
+        {
+          "kind": "repository",
+          "url": "https://github.com/Honmono-ai/Honmono_io"
+        }
+      ],
+      "note": "Honmono SN140 subnet protocol, miner and validator code, in the on-chain owner's account. The on-chain honmono-subnet link returns 404."
     }
   }
 }

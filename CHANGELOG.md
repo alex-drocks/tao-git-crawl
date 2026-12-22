@@ -10,6 +10,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Use this section for changes that have merged but have not been released yet.
 Move entries into a dated version section when cutting the next tag.
 
+### Changed
+
+- Track the public repositories of SN94 Cathedral, SN126 Attelier and SN140 Honmono. Their on-chain GitHub links return
+  `404`, so they scored zero.
+
 ## [2.6.1] - 2026-12-22
 
 ### Fixed
