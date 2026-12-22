@@ -17,7 +17,11 @@ Move entries into a dated version section when cutting the next tag.
 - Recover soon from a publication that was interrupted or could not save its final report. The ranking was hidden with
   `503` until the next scheduled crawl. It still stays hidden until its registrations are checked.
 - Keep the scheduler running when ranking or guard metadata cannot be read. Preserve interrupted publications
-  and retry after interrupted registration checks or a failed guard write.
+  and retry after interrupted registration checks.
+- Time out when a chain endpoint accepts a connection but stops answering. It blocked the scheduler indefinitely,
+  including its regular crawls.
+- Retry at every identity poll when a full disk prevents hiding a ranking whose registration changed.
+- Crawl again soon after a crawl process is killed, for example when the machine runs out of memory.
 
 ## [2.6.0] - 2026-12-22
 

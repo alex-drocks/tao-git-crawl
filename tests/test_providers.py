@@ -1,7 +1,16 @@
+import base64
+import hashlib
 import json
+import re
+import socket
+import sys
+import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
+from tao_git_crawl import providers
 from tao_git_crawl.providers import (
     JsonSubnetIdentityProvider,
     SubstrateSubnetIdentityProvider,
@@ -347,3 +356,49 @@ def test_json_rejects_ambiguous_snapshot_before_scope_filter(tmp_path, payload):
     path.write_text(payload)
     with pytest.raises(ValueError):
         list(JsonSubnetIdentityProvider(path).fetch([2]))
+
+
+def test_substrate_provider_connects_with_a_timeout(monkeypatch):
+    # Also runs where the optional chain extra is not installed.
+    calls = []
+    fake = SimpleNamespace(SubstrateInterface=lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setitem(sys.modules, "substrateinterface", fake)
+    SubstrateSubnetIdentityProvider(endpoint="ws://chain")._connect()
+    assert calls[0]["url"] == "ws://chain"
+    assert calls[0]["ws_options"]["timeout"] > 0
+
+
+@pytest.mark.parametrize("handshake", [False, True], ids=["silent_on_connect", "silent_after_handshake"])
+def test_substrate_provider_gives_up_on_a_silent_endpoint(monkeypatch, handshake):
+    pytest.importorskip("substrateinterface")
+    monkeypatch.setattr(providers, "CHAIN_READ_TIMEOUT_SECONDS", 0.3)
+    outcome, clients = [], []
+
+    def serve(server):
+        client, _ = server.accept()
+        clients.append(client)
+        if handshake:
+            key = re.search(r"Sec-WebSocket-Key: (\S+)", client.recv(4096).decode(), re.IGNORECASE)[1]
+            digest = hashlib.sha1(f"{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode()).digest()
+            client.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                b"Sec-WebSocket-Accept: " + base64.b64encode(digest) + b"\r\n\r\n"
+            )
+
+    def read(url):
+        try:
+            outcome.append(list(SubstrateSubnetIdentityProvider(endpoint=url).fetch_active()))
+        except Exception as exc:  # noqa: BLE001 - any error is fine, hanging is not
+            outcome.append(exc)
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=serve, args=(server,), daemon=True).start()
+        reader = threading.Thread(target=read, args=(f"ws://127.0.0.1:{server.getsockname()[1]}",), daemon=True)
+        started = time.monotonic()
+        reader.start()
+        reader.join(10)
+        elapsed = time.monotonic() - started
+        for client in clients:
+            client.close()
+    assert elapsed < 10, "the chain read never gave up"
+    assert "timed out" in str(outcome[0])

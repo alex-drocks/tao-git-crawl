@@ -16,6 +16,8 @@ DEFAULT_NETWORK_ENDPOINTS = {
 }
 DEFAULT_NETWORK = "finney"
 DEFAULT_ENDPOINT = DEFAULT_NETWORK_ENDPOINTS[DEFAULT_NETWORK]
+# Per socket read, not for the whole query.
+CHAIN_READ_TIMEOUT_SECONDS = 30
 ROOT_NETUID = 0
 MIN_REGULAR_SUBNET_NETUID = 1
 # Subtensor's NetUid is a u16. The active population comes from NetworksAdded at the
@@ -125,7 +127,8 @@ class SubstrateSubnetIdentityProvider:
             from substrateinterface import SubstrateInterface
         except ImportError as exc:  # pragma: no cover - exercised by installed CLI users without optional extra
             raise RuntimeError("Install tao-git-crawl[chain] to query live Bittensor chain endpoints") from exc
-        return SubstrateInterface(url=self.endpoint)
+        # Without a timeout, an endpoint that accepts the connection but never answers blocks the caller forever.
+        return SubstrateInterface(url=self.endpoint, ws_options={"timeout": CHAIN_READ_TIMEOUT_SECONDS})
 
 
 def _unique_fields(items: list[tuple[str, object]]) -> dict[str, object]:

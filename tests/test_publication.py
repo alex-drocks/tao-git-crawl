@@ -979,7 +979,7 @@ def test_live_restart_keeps_recovered_tree_hidden_until_identity_reconciliation(
     assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
 
 
-def schedule(run, monkeypatch, tmp_path, reachable, until, *, run_on_start=True):
+def schedule(run, monkeypatch, tmp_path, reachable, until, *, run_on_start=True, rows=ROWS):
     """Run the real scheduler loop and CLI on a fake clock. Each subnet takes 10 minutes to crawl.
 
     Return the time each crawl started and ended, and the API status after it.
@@ -1000,7 +1000,7 @@ def schedule(run, monkeypatch, tmp_path, reachable, until, *, run_on_start=True)
     def crawl(log_dir):
         started = clock[0]
         advance(1)
-        code = run.invoke("--verify-identities")
+        code = run.invoke("--verify-identities", rows=rows)
         crawls.append((started, clock[0], code, api.handle_api_request(run.output, "/api/scores").status))
         return code
 
@@ -1009,7 +1009,7 @@ def schedule(run, monkeypatch, tmp_path, reachable, until, *, run_on_start=True)
     monkeypatch.setenv("TAO_CRAWL_RUN_ON_START", str(run_on_start))
     for name in ("INTERVAL_SECONDS", "IDENTITY_CHECK_SECONDS"):
         monkeypatch.delenv(f"TAO_CRAWL_{name}", raising=False)
-    run.fixture.write_text(json.dumps(ROWS))
+    run.fixture.write_text(json.dumps(rows))
     run.watch = lambda n: advance(600)
     monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(scheduler.time, "sleep", advance)
@@ -1239,6 +1239,7 @@ def test_guard_write_failure_is_logged_and_retried(run, monkeypatch, tmp_path, c
     current = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
     monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
     monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: 1)
+    monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: None)
 
     def full(*args, **kwargs):
         raise OSError("no space left on device")
@@ -1268,7 +1269,172 @@ def test_changed_registration_waits_for_writer_then_hides_scores_before_crawl(ru
         return run.invoke("--verify-identities", rows=replacement)
 
     monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: None)
     with publication.output_writer(run.output):
-        assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (1, current, True)
+        # No crawl ran, so there is no exit code.
+        assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (None, current, True)
     assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (0, current, False)
     assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
+
+
+def disk_full_for_guards(monkeypatch, full):
+    """Fail the scheduler's own marker writes while full() is true. Return the number of attempts."""
+    write, attempts = scheduler.write_json_atomic, []
+
+    def flaky(*args, **kwargs):
+        attempts.append(1)
+        if full(len(attempts)):
+            raise OSError("no space left on device")
+        write(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "write_json_atomic", flaky)
+    return attempts
+
+
+def test_brief_write_error_does_not_leave_a_replaced_registration_visible(run, monkeypatch, tmp_path):
+    assert run.invoke() == 0
+    replacement = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+    current = scheduler._identity_fingerprint(list(map_rows(run, replacement)))
+    attempts = disk_full_for_guards(monkeypatch, lambda attempt: attempt < 3)
+    monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+
+    def crawl(log_dir):
+        get(run.output, "/api/scores", 503)
+        return run.invoke("--verify-identities", rows=replacement)
+
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, current) == (0, current, False)
+    assert len(attempts) == 3
+
+
+@pytest.mark.parametrize("chain_down", [False, True])
+def test_full_disk_hides_a_replaced_registration_soon_after_space_is_freed(run, monkeypatch, tmp_path, chain_down):
+    assert run.invoke() == 0
+    replacement = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+    freed, reachable_again, now, hidden = 10 * HOUR, 14 * HOUR if chain_down else 0, [0], []
+
+    def reachable(clock):
+        now[0] = clock
+        return clock < 5 * HOUR or clock >= reachable_again
+
+    disk_full_for_guards(monkeypatch, lambda attempt: scheduler.time.monotonic() < freed)
+    write_guard = scheduler._write_identity_guard_failure
+
+    def guard(*args, **kwargs):
+        written = write_guard(*args, **kwargs)
+        if written and not hidden:
+            hidden.append(scheduler.time.monotonic())
+            get(run.output, "/api/scores", 503)
+        return written
+
+    monkeypatch.setattr(scheduler, "_write_identity_guard_failure", guard)
+    crawls = schedule(run, monkeypatch, tmp_path, reachable, 20 * HOUR, rows=replacement)
+    assert freed <= hidden[0] <= freed + 1000
+    # No crawl ran while the old ranking could not be hidden, so there is no reason to back off.
+    assert [crawl[2:] for crawl in crawls] == [(0, 200)]
+    assert max(freed, reachable_again) <= crawls[0][0] <= max(freed, reachable_again) + 1000
+    assert get(run.output, "/api/scores")["scores"][0]["epoch_id"] == "registration-44"
+
+
+@pytest.mark.parametrize(("code", "gaps"), [(-9, [900, 1800, 3600]), (1, [24 * HOUR] * 3)])
+@pytest.mark.parametrize("cold", [True, False])
+def test_killed_crawl_is_retried_early_with_backoff(run, monkeypatch, tmp_path, code, gaps, cold):
+    if not cold:
+        assert run.invoke() == 0
+    invoke, runs = run.invoke, []
+
+    def killed(*args, **kwargs):
+        runs.append(1)
+        return code if len(runs) <= 3 else invoke(*args, **kwargs)
+
+    run.invoke = killed
+    crawls = schedule(run, monkeypatch, tmp_path, lambda now: True, sum(gaps) + 2 * HOUR)
+    assert [crawl[2:] for crawl in crawls] == [(code, 503 if cold else 200)] * 3 + [(0, 200)]
+    assert [after[0] - before[1] for before, after in zip(crawls, crawls[1:], strict=False)] == gaps
+    assert_snapshot(run.output, run.lines)
+
+
+def test_guard_is_retried_at_the_next_poll_while_the_next_crawl_backs_off(run, monkeypatch, tmp_path):
+    assert run.invoke() == 0
+    replacement = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+    now, runs, hidden = scheduler.time, [], []
+
+    def killed(*args, **kwargs):
+        runs.append(1)
+        if len(runs) == 2:  # The registration changes during the first early retry, while the disk is full.
+            run.fixture.write_text(json.dumps(replacement))
+        return -9
+
+    run.invoke = killed
+    disk_full_for_guards(monkeypatch, lambda attempt: attempt <= 3)
+    write_guard = scheduler._write_identity_guard_failure
+
+    def guard(*args, **kwargs):
+        written = write_guard(*args, **kwargs)
+        if written and not hidden:
+            hidden.append(now.monotonic())
+            get(run.output, "/api/scores", 503)
+        return written
+
+    monkeypatch.setattr(scheduler, "_write_identity_guard_failure", guard)
+    crawls = schedule(run, monkeypatch, tmp_path, lambda clock: True, 1.5 * HOUR)
+    assert [crawl[3] for crawl in crawls] == [200, 200, 503]
+    assert 900 <= hidden[0] - crawls[1][1] <= 910
+    assert 1800 <= crawls[2][0] - crawls[1][1] <= 1810
+
+
+def test_disabled_polling_makes_no_chain_reads_or_guard_decisions(run, monkeypatch, tmp_path):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("polling is disabled")
+
+    starts, clock = [], [0]
+
+    def crawl(log_dir):
+        starts.append(clock[0])
+        if len(starts) == 3:
+            raise KeyboardInterrupt
+        return -9
+
+    for name in ("_fetch_live_identity_fingerprint_safely", "_run_crawl_with_identity_guard", "_read_marker"):
+        monkeypatch.setattr(scheduler, name, unexpected)
+    monkeypatch.setenv("GITHUB_TOKEN", "fake-token")
+    monkeypatch.setenv("TAO_CRAWL_IDENTITY_CHECK_SECONDS", "0")
+    monkeypatch.setenv("TAO_CRAWL_INTERVAL_SECONDS", "86400")
+    monkeypatch.setenv("TAO_CRAWL_RUN_ON_START", "true")
+    monkeypatch.setenv("TAO_CRAWL_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(scheduler.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    with pytest.raises(KeyboardInterrupt):
+        scheduler.main()
+    assert starts == [0, 24 * HOUR, 48 * HOUR]
+
+
+@pytest.mark.parametrize("failing_write", [None, 1, 3])
+@pytest.mark.parametrize("chain_reachable", [True, False])
+def test_change_seen_by_every_attempt_is_bounded_and_owed_if_unsettled(
+    run, monkeypatch, tmp_path, chain_reachable, failing_write
+):
+    baseline = scheduler._identity_fingerprint(list(map_rows(run, ROWS)))
+    crawls, writes = [], []
+
+    def crawl(log_dir):
+        crawls.append(1)
+        run.watch = lambda n: run.fixture.write_text(json.dumps(ROWS))
+        return run.invoke("--verify-identities", rows=OTHER_ROWS)
+
+    write_guard = scheduler._write_identity_guard_failure
+
+    def guard(*args, **kwargs):
+        writes.append(1)
+        return len(writes) != failing_write and write_guard(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "run_crawl", crawl)
+    monkeypatch.setattr(scheduler, "_write_identity_guard_failure", guard)
+    monkeypatch.setattr(
+        scheduler, "_fetch_live_identity_fingerprint_safely", lambda: baseline if chain_reachable else None
+    )
+    owed = not chain_reachable or failing_write is not None
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, baseline) == (1, baseline, owed)
+    assert len(crawls) == (1 if failing_write == 1 else 3)

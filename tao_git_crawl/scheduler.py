@@ -53,6 +53,7 @@ MAX_IDENTITY_GUARD_RUNS = 3
 # Crawls are expensive. Each early one that fails doubles the wait from here.
 OWED_CRAWL_BACKOFF_SECONDS = 1800
 SNAPSHOT_READ_ATTEMPTS = 3
+GUARD_WRITE_ATTEMPTS = 3
 # Exit 3 also publishes a complete generation and participates in identity retries.
 COMPLETED_CRAWL_EXIT_CODES = frozenset({0, EXIT_SUBNET_FAILURES})
 IDENTITY_CHANGED_MESSAGE = "Live subnet identity changed; starting crawl before the normal interval"
@@ -224,6 +225,8 @@ def _wait_for_crawl_trigger(
 
         if identity_check_interval <= 0:
             continue
+        if owed_delay is not None and latest is not None:
+            _hide_replaced_ranking(latest)
         current = _fetch_live_identity_fingerprint_safely()
         if current is None:
             continue
@@ -326,11 +329,12 @@ def _read_marker(output: Path) -> _Marker:
 def _run_crawl_with_identity_guard(
     log_dir: Path,
     baseline: IdentityFingerprint | None,
-) -> tuple[int, IdentityFingerprint | None, bool]:
+) -> tuple[int | None, IdentityFingerprint | None, bool]:
     """Run until attribution is stable, then fail closed after a bounded number of attempts.
 
     Return the exit code, the identities to compare later polls with, and whether
-    a crawl is owed after a chain outage, interrupted publication or failed guard write.
+    a crawl is owed after a chain outage, killed crawl, interrupted publication or
+    failed guard write. The exit code is None if the guard failed before any crawl ran.
     """
     before = baseline if baseline is not None else _fetch_live_identity_fingerprint_safely()
     exit_code = 1
@@ -340,12 +344,13 @@ def _run_crawl_with_identity_guard(
     for attempt in range(1, MAX_IDENTITY_GUARD_RUNS + 1):
         mismatch = before is not None and _snapshot_state(output, before) is _Snapshot.MISMATCH
         if mismatch and not _write_identity_guard_failure("published population or identity changed"):
-            return 1, before, True
+            return None if attempt == 1 else 1, before, True
         exit_code = run_crawl(log_dir)
         observed_after = _fetch_live_identity_fingerprint_safely()
         failed = exit_code not in COMPLETED_CRAWL_EXIT_CODES
         marker = _read_marker(output) if failed else _Marker.ABSENT
-        owed = failed and (observed_after is None or marker.needs_recovery)
+        killed = exit_code < 0  # By a signal, e.g. when the machine runs out of memory.
+        owed = failed and (observed_after is None or marker.needs_recovery or killed)
         # An unreachable chain says nothing about a change. Fall back to the last
         # known identities, or to the snapshot's own bindings if there are none.
         known = observed_after if observed_after is not None else before
@@ -398,29 +403,51 @@ def _run_crawl_with_identity_guard(
     return exit_code, after, owed
 
 
+def _hide_replaced_ranking(fingerprint: IdentityFingerprint) -> None:
+    """Try again to hide a ranking that no longer matches the last known identities.
+
+    This is cheap, so it does not wait for the owed crawl, its backoff or the chain.
+    """
+    output = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
+    if _read_marker(output) not in {_Marker.ABSENT, _Marker.UNREADABLE}:
+        return
+    if _snapshot_state(output, fingerprint) is _Snapshot.MISMATCH:
+        _write_identity_guard_failure("published population or identity changed")
+
+
 def _write_identity_guard_failure(reason: str, *, level: int = logging.WARNING) -> bool:
-    """Confirm a guard is in place, preserving the CLI's recovery information."""
-    output_dir = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
-    try:
-        with output_writer(output_dir):
-            marker = _read_marker(output_dir)
-            if marker not in {_Marker.PUBLISHING, _Marker.RECONCILING}:
-                # Install a missing guard even when lookup failed. Only replace a
-                # known failure, e.g. to consume the CLI's identity change.
-                write_json_atomic(
-                    output_dir / IDENTITY_RECONCILIATION_FILENAME,
-                    {
-                        "status": "failed",
-                        "detected_at": datetime.now(UTC).isoformat(),
-                        "reason": reason,
-                    },
-                    if_absent=marker in {_Marker.ABSENT, _Marker.UNREADABLE},
-                )
-    except OSError as exc:
-        logger.error("Could not confirm that scores are hidden (%s). Will retry: %s", reason, exc)
-        return False
+    """Confirm a guard is in place. The old ranking stays visible until then, so retry brief errors at once."""
+    for attempt in range(1, GUARD_WRITE_ATTEMPTS + 1):
+        try:
+            _install_identity_guard(reason)
+        except OSError as exc:
+            if attempt == GUARD_WRITE_ATTEMPTS:
+                logger.error("Could not confirm that scores are hidden (%s). Will retry: %s", reason, exc)
+                return False
+            time.sleep(1)
+        else:
+            break
     logger.log(level, "%s. Score publication is disabled until reconciliation.", reason)
     return True
+
+
+def _install_identity_guard(reason: str) -> None:
+    """Write the marker that hides scores, preserving the CLI's recovery information."""
+    output_dir = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
+    with output_writer(output_dir):
+        marker = _read_marker(output_dir)
+        if marker not in {_Marker.PUBLISHING, _Marker.RECONCILING}:
+            # Install a missing guard even when lookup failed. Only replace a
+            # known failure, e.g. to consume the CLI's identity change.
+            write_json_atomic(
+                output_dir / IDENTITY_RECONCILIATION_FILENAME,
+                {
+                    "status": "failed",
+                    "detected_at": datetime.now(UTC).isoformat(),
+                    "reason": reason,
+                },
+                if_absent=marker in {_Marker.ABSENT, _Marker.UNREADABLE},
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -508,8 +535,9 @@ def main() -> int:  # noqa: D401
             owed_crawl.delay if owed_crawl else None,
         )
         if identity_check_interval > 0:
-            _, identity_fingerprint, owed = _run_crawl_with_identity_guard(log_dir, observed_fingerprint)
-            owed_crawl = _next_owed_crawl(owed_crawl, owed=owed, early=early)
+            exit_code, identity_fingerprint, owed = _run_crawl_with_identity_guard(log_dir, observed_fingerprint)
+            # Only crawls are expensive. Do not back off when none could start.
+            owed_crawl = _next_owed_crawl(owed_crawl, owed=owed, early=early and exit_code is not None)
         else:
             run_crawl(log_dir)
 

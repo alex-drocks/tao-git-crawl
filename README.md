@@ -135,10 +135,14 @@ swap, the next crawl checks the recovered registrations before making scores ava
 prevent verification, the scheduler keeps the files and retries the comparison on a later poll.
 
 After a failed crawl, the scheduler tries again at the next successful identity poll if the chain was unreachable
-afterwards or if registration reconciliation or publication was interrupted. This also applies to interruptions found
-at startup, even with `TAO_CRAWL_RUN_ON_START=false`. If the scheduler cannot read the sentinel, it preserves any
-existing transaction and can still create a missing guard. If it cannot confirm that scores are hidden, it logs an
-error and schedules an early retry.
+afterwards, if registration reconciliation or publication was interrupted, or if the crawl process was killed, for
+example when the machine ran out of memory. Interruptions of reconciliation or publication are also found at startup,
+even with `TAO_CRAWL_RUN_ON_START=false`. A chain endpoint that stops answering for 30 seconds counts as unreachable.
+
+If the scheduler cannot read the sentinel, it preserves any existing transaction and can still create a missing guard.
+If it cannot hide a ranking whose registration changed, for example because the disk is full, it logs an error and
+does not start a crawl. The old ranking stays visible until the guard is written. The scheduler tries again at every
+identity poll, without the longer waits described below.
 
 If an early crawl fails the same way, the next one waits at least 30 minutes, then twice as long each time, and
 never longer than the normal interval. A scheduled crawl that fails this way always gets one prompt retry, and a
