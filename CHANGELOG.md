@@ -10,6 +10,21 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Use this section for changes that have merged but have not been released yet.
 Move entries into a dated version section when cutting the next tag.
 
+## [2.6.0] - 2026-12-22
+
+### Added
+
+- Both aggregate API responses include `crawl_progress` for the latest attempt. The score aggregate has its own
+  `run_id`, `published_at`, `complete` and `pending_count`, and each score row has a `snapshot_id` and `epoch_id`.
+- Track Green Compute's public SN110 validator repository.
+
+### Changed
+
+- Update the crawler and API together. After an upgrade, `/api/scores` returns `503` until the first complete crawl
+  publishes a ranking, and `/health` returns `503` while that crawl runs.
+- A refresh keeps the previous crawl until it publishes, so allow disk space for both.
+- `resolve` and scoped crawls (`--netuid`, `--from-json`) need a separate output directory from a full crawl.
+
 ### Fixed
 
 - Publish rankings and activity together after a complete crawl, including exit `3`. Failed subnets score zero
@@ -323,7 +338,8 @@ Move entries into a dated version section when cutting the next tag.
 
 - Keep local runtime state directories out of git and Docker build contexts.
 
-[Unreleased]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.5.0...HEAD
+[Unreleased]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.6.0...HEAD
+[2.6.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/alex-drocks/tao-git-crawl/compare/v2.3.0...v2.4.0
