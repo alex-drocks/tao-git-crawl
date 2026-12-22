@@ -98,7 +98,8 @@ host-facing API with `TAO_API_BIND_HOST` and `TAO_API_PORT`; do not change `TAO_
 because Docker must be able to reach the API process before publishing it on the host's loopback interface.
 
 Docker scheduler runs use a trailing 365-day score/activity window by default: when `TAO_CRAWL_SINCE` is unset, each
-scheduled crawl computes `--since` from the current UTC date minus `TAO_CRAWL_WINDOW_DAYS`. Bare git mirrors still
+scheduled crawl computes `--since` from the current UTC date minus `TAO_CRAWL_WINDOW_DAYS`. The window length measures
+elapsed days, so the default can include 366 UTC dates counting both endpoints. Bare git mirrors still
 persist under `/data/cache`, so repeat runs reuse local clones and fetch current refs before recomputing the rolling
 window. This default keeps investor-facing rankings focused on sustained recent shipping, not ancient history or only
 the repositories that changed since the previous scheduler run.
@@ -125,9 +126,16 @@ score and health requests return `503`, and per-subnet scores and crawl rows are
 successful reconciliation. If archival fails, it remains with `status: failed` so stale output cannot become live again
 without operator recovery or a successful subsequent crawl.
 
-The scheduler also writes a `status: failed` sentinel when a guarded crawl exits fatally, meaning any exit code other
-than `0` or `3`. A crawl that completes with per-subnet failures exits `3` and still publishes its scores: each failed
-subnet scores `0` with status `crawl_failed` and its crawl datasets are hidden, while every other subnet stays live.
+A refresh writes new data under `.pending-crawl/` on the output volume. Allow space for the previous and next
+crawl. The CLI locks the output directory against concurrent writers. The default scheduler rechecks live identities
+before publication and retries detected changes. Publication briefly uses the same sentinel while swapping the
+subnet tree and replacing the aggregate last. The next crawl recovers an interrupted swap.
+
+A failed or unfinished run leaves the previous complete snapshot available only for the same population, identities
+and resolution. A registration change invalidates the ranking for the whole population because it affects all ranks.
+Without a verified snapshot, `/api/scores` returns `503`, embedded scores are null and no per-subnet score is served.
+This also applies on upgrade until the first complete crawl with generation metadata. Update the crawler and API
+together and let that crawl finish before enabling a file reader on a legacy volume.
 
 Set `TAO_CRAWL_INCREMENTAL=true` only for operator diagnostics where latest-delta output is intentional. Incremental
 mode uses `TAO_CRAWL_STATE_DB` to crawl only changes since the previously stored default-branch head, so API activity
@@ -154,11 +162,16 @@ The API service mounts the same `tao-data` volume read-only and exposes frontend
 
 Diagnostic crawl-file endpoints such as `/failures`, `/excluded`, and `/crawl-runs` remain available per subnet, but they are not part of the normal frontend activity contract.
 
-When `crawl-report.json` is present, the API treats it as the current-run source of truth. If the latest run marks a
-subnet as unresolved, failed, inaccessible, attribution-rejected, or not yet crawled, subnet detail payloads expose
-`current_crawl` plus the current score/target metadata, but crawl-derived summary, activity, and JSONL datasets are not
-served from stale files.
-Those dataset endpoints return a JSON `404` instead of leaking activity from an older crawl.
+`/api/crawl-report` tracks the latest attempt. Its `run_id`, `status`, `pending_netuids`, `pending_count`,
+`failed_count` and outcome lists distinguish outstanding work from completed failures. `complete` becomes true
+only after publication. Both aggregate API responses include a separate `crawl_progress` summary.
+The score aggregate's own `run_id`, `published_at`, `complete` and `pending_count` describe the published ranking.
+Each row carries that generation's `snapshot_id` and its registration `epoch_id`. Compare the two run IDs to tell
+when a refresh is serving an earlier snapshot.
+
+`current_crawl`, summary, activity and datasets follow the published scores. An unresolved, inaccessible,
+attribution-rejected or omitted subnet has no current crawl data. Those dataset endpoints return JSON `404`.
+A scoped run leaves omitted histories on disk and excludes their scores from every API endpoint.
 
 ### Subnet Activity
 
@@ -184,7 +197,7 @@ When detailed rows are available, `/api/subnets/<netuid>/file-changes` returns c
 
 ### Subnet Scores
 
-Each crawl writes `subnet-scores.json` plus `subnets/<netuid>/score.json`. The API also embeds the same score object in `/api/subnets`, `/api/subnets/<netuid>`, and `/api/subnets/<netuid>/summary`.
+Each successful publication writes `subnet-scores.json` plus `subnets/<netuid>/score.json`. The API also embeds the same score object in `/api/subnets`, `/api/subnets/<netuid>`, and `/api/subnets/<netuid>/summary`.
 Score outputs use schema version `tao-git-crawl-score-v3`.
 
 Scores first use raw global-max normalization for metrics covering the selected crawl window and for 30-day momentum
@@ -195,7 +208,8 @@ local to that subset and are not comparable to a full-network ranking. The weigh
 so the top subnet score is `100.00`; the pre-rescale value is retained as `composite_score` for inspection. Each score
 also includes `score_momentum`, a 0-100 frontend-friendly 30-day momentum score, plus `rank` and `rank_total` fields for
 frontend display, where rank `1` is the top subnet and equal scores share the same rank. Unresolved GitHub metadata,
-missing crawl output, failed crawls, attribution-rejected targets, and subnets with no crawlable repositories score `0`.
+terminal GitHub 404s, attribution-rejected targets and subnets with no crawlable repositories score `0`.
+An acquisition failure or missing output prevents publication of the entire new ranking.
 `raw_metrics` contains source counts and 30-day momentum sub-metric counts; the derived 30-day display score is exposed
 only as top-level `score_momentum`.
 
@@ -212,8 +226,9 @@ The weighted score is:
 
 The 30d momentum component is a nested score over credited activity authored in the final 30 days of the crawl window,
 using a half-open `[score_until - 30 days, score_until)` day range when the crawl has an explicit `history_until`.
-Default scheduler crawls omit `history_until`, so the scorer uses tomorrow's UTC date as the exclusive bound and includes
-commits authored today.
+History includes the explicit end timestamp itself. With no explicit end the crawler saves the run's UTC date as
+`score_as_of`. Both history and momentum stop at the following midnight, even if scoring or a later API request
+crosses midnight.
 
 | Momentum metric | Momentum weight |
 | --------------- | --------------- |
@@ -226,8 +241,8 @@ Credited activity uses `git-crawl` path classification plus local artifact/data 
 available, the scorer excludes rows marked binary, lockfile, generated, vendored, spec/schema-like, or artifact/data
 before counting file changes, lines, active days, contributors, commits-per-active-day, and momentum. If detailed rows
 are unavailable, it falls back to `git-crawl` `activity.json` or already-filtered source-like aggregate totals and does
-not fall back to raw churn totals. Aggregate fallbacks cannot reconstruct 30-day momentum unless the aggregate crawl
-window itself is 30 days or shorter. Repository breadth is reported only for repositories with credited activity in the
+not fall back to raw churn totals. Aggregate fallback credits momentum only when all observed activity dates
+fit the same half-open interval, or when the implicit history window itself fits. Otherwise momentum is zero. Repository breadth is reported only for repositories with credited activity in the
 scoring window. The default `source_like` crawl filter reduces upstream noise before outputs are written;
 `tao-git-crawl` then rechecks detailed rows for investor-facing scoring and API activity.
 
@@ -279,6 +294,11 @@ For a same-host consumer service, keep the Docker host binding on loopback and c
 API URL, such as `http://127.0.0.1:8080`. The stable aggregate integration endpoints are `/api/scores` and
 `/api/subnets`; the consumer does not need the crawler's `GITHUB_TOKEN`. If you set another `TAO_API_PORT`, use that
 host port in the consumer URL.
+
+TaoFlows can continue to read scores, fetch subnet details, check exact score equality and registration, and reread
+scores. A failed refresh should preserve its last accepted snapshot. The public `/api/git-scores` refresh time can
+advance when TaoFlows reads the same snapshot again. For source freshness, a consumer can deduplicate by `run_id`
+and display `published_at` separately from its ingestion time.
 
 To serve a public read-only API, keep Docker bound to `127.0.0.1` and put a reverse proxy such as Caddy, nginx, Traefik, or Cloudflare Tunnel in front of it. The API includes a generous in-memory guardrail of `1200` requests per `60` seconds per TCP peer and returns `429` with `Retry-After` when exceeded. This is enough to stop accidental or blunt direct abuse, but the proxy should still handle TLS, compression, caching, stricter public request limits, and any authentication or allowlists you want. Because Docker sees a reverse proxy as one peer, high-traffic public deployments should enforce request limits at the proxy and raise or disable the backend limit if needed. For browser frontends on another origin, set `TAO_API_CORS_ORIGIN` to that website origin, or leave the default `*` only when you intentionally want an open public API.
 
@@ -423,8 +443,10 @@ tao-git-crawl resolve \
 
 For authoritative crawl-history lifecycle separation, each JSON row passed to `crawl` must include the positive
 top-level `registered_at` block from `NetworkRegisteredAt`; crawling fails closed when it is absent. The read-only
-`resolve` command can still inspect rows without it.
-JSON inputs are not assumed to be a full active-network snapshot, so omitted netuids are not archived as deregistered.
+`resolve` command can still inspect rows without it. Use a separate output directory for `resolve` once a directory
+contains crawl data. The top-level `registration_block` alias is accepted. Nested identity fields never set the
+registration. Duplicate netuids, repeated JSON keys and conflicting aliases are rejected before reconciliation.
+JSON inputs are scoped, so omitted netuids are not archived as deregistered.
 
 The default Finney endpoint is `wss://entrypoint-finney.opentensor.ai:443`. Use `--endpoint` for a self-hosted or archive node.
 Live resolution covers every active subnet in `NetworksAdded`; JSON resolution keeps every listed netuid from `1` up to
@@ -457,13 +479,17 @@ tao-git-crawl crawl \
 For investor-facing score output, omit `--state-db` so each crawl output covers the complete selected `--since` window.
 Use `--state-db` only when you intentionally want incremental default-branch output from the previous stored heads.
 
+The pinned upstream `git-crawl` can count a shallow mirror's boundary as a full import or return zero activity for a
+missing advertised default branch. Use full mirrors and verify the advertised branch when investigating unexpected
+totals. A complete crawl report alone cannot prove that upstream Git history is complete.
+
 `crawl` exit codes:
 
 | Code | Meaning |
 | ---- | ------- |
 | `0` | Every crawled subnet succeeded. |
-| `3` | The run completed and published scores, but some subnets failed; they score `0` with status `crawl_failed`. |
-| `1` | Nothing trustworthy was published: a fatal snapshot, reconciliation, or config error, a `--fail-fast` abort, or every crawled subnet failed. |
+| `3` | Acquisition finished with some failed subnets. No new ranking was published. |
+| `1` | Fatal snapshot, reconciliation, config or publication error, a `--fail-fast` abort, or all crawled subnets failed. |
 | `2` | Invalid command-line arguments. |
 
 Crawl SN64 from the full Chutes owner:

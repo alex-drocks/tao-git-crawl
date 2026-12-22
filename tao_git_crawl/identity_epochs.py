@@ -94,6 +94,22 @@ def reconcile_identity_epochs(
     output_path = Path(output_dir)
     detected_at = (now or datetime.now(UTC)).astimezone(UTC)
     sentinel_path = output_path / IDENTITY_RECONCILIATION_FILENAME
+    # Avoid even a short outage on the common unchanged restart. Any change
+    # in membership or attribution makes the prior population unsafe to reuse.
+    expected = {record.netuid: identity_epoch(record) for record in records}
+    subnets = output_path / "subnets"
+    unchanged = (
+        len(records) == len(expected)
+        and all(epoch.registered_at is not None for epoch in expected.values())
+        and all(_read_epoch_marker(subnets / str(n) / "identity-epoch.json") == e for n, e in expected.items())
+        and (
+            not full_snapshot
+            or not subnets.exists()
+            or all(int(p.name) in expected for p in subnets.iterdir() if p.name.isdigit() and p.is_dir())
+        )
+    )
+    if unchanged and not sentinel_path.exists():
+        return []
     write_json_atomic(
         sentinel_path,
         {
@@ -118,6 +134,7 @@ def reconcile_identity_epochs(
             },
         )
         raise
+    (output_path / "subnet-scores.json").unlink(missing_ok=True)
     sentinel_path.unlink()
     return events
 
@@ -147,6 +164,8 @@ def _reconcile_identity_epochs(
         )
     subnets_path = output_path / "subnets"
     current_epochs = {record.netuid: identity_epoch(record) for record in records}
+    if len(current_epochs) != len(records):
+        raise ValueError("Duplicate subnet netuid in identity snapshot")
     events: list[IdentityHistoryEvent] = []
 
     for netuid, current in sorted(current_epochs.items()):

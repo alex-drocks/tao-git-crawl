@@ -10,6 +10,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 Use this section for changes that have merged but have not been released yet.
 Move entries into a dated version section when cutting the next tag.
 
+### Fixed
+
+- Publish rankings and activity together after a complete crawl. Keep progress separate and retain a verified
+  snapshot during refreshes and failures while its population and identities still match.
+- Reject ambiguous JSON lifecycles, protect crawl directories from standalone resolution and withhold omitted scores.
+- Match credited detail feeds and aggregate momentum to the run's UTC window. Include upstream filtered skips once.
+
 ## [2.5.0] - 2026-12-18
 
 ### Added

@@ -38,16 +38,17 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from .cli import EXIT_SUBNET_FAILURES
-from .identity_epochs import IDENTITY_RECONCILIATION_FILENAME
+from .identity_epochs import IDENTITY_RECONCILIATION_FILENAME, identity_epoch
 from .models import GITHUB_DISCOVERY_FIELDS, SubnetIdentityRecord
 from .providers import DEFAULT_NETWORK_ENDPOINTS, SubstrateSubnetIdentityProvider
+from .publication import published_scores
 
 logger = logging.getLogger("tao-git-crawl.scheduler")
 DEFAULT_CRAWL_WINDOW_DAYS = 365
 DEFAULT_IDENTITY_CHECK_SECONDS = 900
 MAX_IDENTITY_GUARD_RUNS = 3
-# Per-subnet failures are already scored as crawl_failed in the published output, so only
-# fatal crawl exits (snapshot, reconciliation, config, or total failure) fail the API closed.
+# Exit 3 finished acquisition without replacing the published ranking. It still
+# participates in the bounded identity-change retry loop.
 COMPLETED_CRAWL_EXIT_CODES = frozenset({0, EXIT_SUBNET_FAILURES})
 type IdentityFingerprint = tuple[tuple[int, int | None, str, tuple[str, ...]], ...]
 
@@ -105,6 +106,9 @@ def build_crawl_command() -> list[str]:
         "--since", _crawl_since_from_env(),
         "--commit-changes-filtration-level", _env("TAO_CRAWL_COMMIT_CHANGES_FILTRATION_LEVEL", "source_like"),
     ]
+
+    if _env_int("TAO_CRAWL_IDENTITY_CHECK_SECONDS", DEFAULT_IDENTITY_CHECK_SECONDS) > 0:
+        cmd.append("--verify-identities")
 
     if _env_bool("TAO_CRAWL_INCREMENTAL", False):
         cmd += ["--state-db", _env("TAO_CRAWL_STATE_DB", "/data/state/db.sqlite")]
@@ -216,6 +220,22 @@ def _wait_for_crawl_trigger(
         latest = current
 
 
+def _matches_snapshot(output: Path, fingerprint: IdentityFingerprint) -> bool:
+    scores = published_scores(output)
+    if not scores or {row["netuid"] for row in scores["scores"]} != {row[0] for row in fingerprint}:
+        return False
+    try:
+        for netuid, block, name, fields in fingerprint:
+            discovery = dict(zip(GITHUB_DISCOVERY_FIELDS, fields, strict=True))
+            record = SubnetIdentityRecord(netuid, block, name, **discovery)
+            marker = output / "subnets" / str(netuid) / "identity-epoch.json"
+            if json.loads(marker.read_text(encoding="utf-8")) != identity_epoch(record).to_dict():
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _run_crawl_with_identity_guard(
     log_dir: Path,
     baseline: IdentityFingerprint | None,
@@ -224,10 +244,17 @@ def _run_crawl_with_identity_guard(
     before = baseline if baseline is not None else _fetch_live_identity_fingerprint_safely()
     exit_code = 1
     after = before
+    output = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
     for attempt in range(1, MAX_IDENTITY_GUARD_RUNS + 1):
+        if before is not None and (output / "subnet-scores.json").exists() and not _matches_snapshot(output, before):
+            _write_identity_guard_failure("published population or identity changed")
         exit_code = run_crawl(log_dir)
         observed_after = _fetch_live_identity_fingerprint_safely()
-        if exit_code not in COMPLETED_CRAWL_EXIT_CODES:
+        changed = observed_after is not None and before is not None and observed_after != before
+        if not changed and exit_code not in COMPLETED_CRAWL_EXIT_CODES:
+            if observed_after is not None and _matches_snapshot(output, observed_after):
+                logger.warning("Crawl failed. Retaining the verified snapshot for unchanged identities.")
+                return exit_code, observed_after
             reason = (
                 f"guarded crawl exited with status {exit_code}; "
                 "score publication is disabled until a successful crawl completes"
@@ -235,8 +262,10 @@ def _run_crawl_with_identity_guard(
             logger.error(reason)
             _write_identity_guard_failure(reason)
             return exit_code, observed_after if observed_after is not None else before
-        if observed_after is None or before is None or observed_after == before:
+        if not changed:
             return exit_code, observed_after if observed_after is not None else before
+        if (output / "subnet-scores.json").exists() and not _matches_snapshot(output, observed_after):
+            _write_identity_guard_failure("subnet identity changed during crawl")
         after = observed_after
         if attempt < MAX_IDENTITY_GUARD_RUNS:
             logger.warning(
@@ -261,6 +290,9 @@ def _write_identity_guard_failure(reason: str) -> None:
     output_dir = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
     output_dir.mkdir(parents=True, exist_ok=True)
     sentinel = output_dir / IDENTITY_RECONCILIATION_FILENAME
+    # Keep the transaction marker for restart recovery after an interrupted swap.
+    if sentinel.exists() and json.loads(sentinel.read_text(encoding="utf-8")).get("status") == "publishing":
+        return
     temporary = sentinel.with_name(f".{sentinel.name}.tmp")
     temporary.write_text(
         json.dumps(

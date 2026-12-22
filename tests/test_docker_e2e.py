@@ -10,8 +10,9 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tao_git_crawl.identity_epochs import reconcile_identity_epochs
 from tao_git_crawl.models import SubnetIdentityRecord
-from tao_git_crawl.resolver import resolve_subnets
+from tao_git_crawl.resolver import resolve_subnets, write_resolution_outputs
 from tao_git_crawl.scoring import write_score_outputs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -94,31 +95,16 @@ def test_docker_api_service_serves_mounted_crawl_outputs(tmp_path):
 
 
 def _write_crawl_output_fixture(output_dir: Path) -> None:
-    subnet_dir = output_dir / "subnets" / "7"
-    crawl_dir = subnet_dir / "crawl"
-    crawl_dir.mkdir(parents=True)
-    _write_json(
-        subnet_dir / "subnet-targets.json",
-        {
-            "targets": [
-                {
-                    "netuid": 7,
-                    "kind": "repository",
-                    "url": "https://github.com/acme/api",
-                    "owner": "acme",
-                    "repo": "api",
-                    "repo_full_name": "acme/api",
-                    "source_field": "subnet_identity.github_repo",
-                    "raw_value": "github.com/acme/api",
-                    "subnet_name": "E2E Subnet",
-                }
-            ]
-        },
-    )
-    _write_json(subnet_dir / "unresolved.json", [])
+    records = [SubnetIdentityRecord(7, 11, "E2E Subnet", "https://github.com/acme/api")]
+    reconcile_identity_epochs(records, output_dir, full_snapshot=True)
+    document = resolve_subnets(records, target_label="bittensor-subnets")
+    write_resolution_outputs(document, output_dir)
+    crawl_dir = output_dir / "subnets" / "7" / "crawl"
+    crawl_dir.mkdir()
     _write_json(
         output_dir / "crawl-report.json",
         {
+            "run_id": "snapshot-e2e",
             "succeeded": [{"netuid": 7, "target": "bittensor-subnet-7"}],
             "failed": [],
             "skipped_unresolved_netuids": [],
@@ -129,6 +115,7 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
         crawl_dir / "summary.json",
         {
             "status": "success",
+            "snapshot_id": "snapshot-e2e",
             "org": "bittensor-subnet-7",
             "run_id": "run-e2e",
             "ref_scope": "default-branch",
@@ -230,10 +217,6 @@ def _write_crawl_output_fixture(output_dir: Path) -> None:
                 "message": "Refresh lockfile",
             },
         ],
-    )
-    document = resolve_subnets(
-        [SubnetIdentityRecord(netuid=7, subnet_name="E2E Subnet", github_repo="https://github.com/acme/api")],
-        target_label="bittensor-subnets",
     )
     write_score_outputs(document, output_dir)
 

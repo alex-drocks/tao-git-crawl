@@ -9,8 +9,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 from git_crawl.github import token_from_env
 
+from .atomic_io import write_json_atomic
 from .crawler import SubnetCrawlReport, crawl_resolved_subnets
-from .identity_epochs import reconcile_identity_epochs
+from .identity_epochs import IDENTITY_RECONCILIATION_FILENAME, identity_epoch, reconcile_identity_epochs
 from .overrides import ResolverConfig, ResolverConfigError, load_resolver_config
 from .providers import (
     DEFAULT_ENDPOINT,
@@ -21,6 +22,7 @@ from .providers import (
     JsonSubnetIdentityProvider,
     SubstrateSubnetIdentityProvider,
 )
+from .publication import output_writer, published_scores, recover_publication
 from .registry import (
     RegistryError,
     load_registry,
@@ -28,8 +30,7 @@ from .registry import (
 )
 from .resolver import resolve_subnets, write_resolution_outputs
 
-# `crawl` finished and published scores, but some subnets failed and were scored as
-# crawl_failed. Distinct from 1 (fatal) and 2 (argparse usage errors).
+# Acquisition finished with subnet failures. Distinct from fatal and usage errors.
 EXIT_SUBNET_FAILURES = 3
 
 
@@ -156,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="maximum repos to crawl concurrently per subnet",
     )
+    crawl.add_argument("--verify-identities", action="store_true", help=argparse.SUPPRESS)
     crawl.add_argument("--fail-fast", action="store_true", help="stop after the first subnet/repo failure")
     crawl.add_argument(
         "--commit-changes-filtration-level",
@@ -174,7 +176,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    try:
+        with output_writer(args.output_dir):
+            return _run(args)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"failed to write crawl output: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.command == "resolve":
+        live_files = ("crawl-report.json", "subnet-scores.json", IDENTITY_RECONCILIATION_FILENAME)
+        subnet_files = ("*/identity-epoch.json", "*/crawl", "*/score.json")
+        if any((args.output_dir / name).exists() for name in live_files) or any(
+            any((args.output_dir / "subnets").glob(pattern)) for pattern in subnet_files
+        ):
+            print("Refusing to resolve over crawl output. Choose a separate --output-dir.", file=sys.stderr)
+            return 1
         try:
             config = _resolver_config_from_args(args)
         except ResolverConfigError as exc:
@@ -202,6 +220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "crawl":
+        recover_publication(args.output_dir)
         try:
             config = _resolver_config_from_args(args)
         except ResolverConfigError as exc:
@@ -214,6 +233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"failed to fetch subnet identity records: {exc}", file=sys.stderr)
             return 1
         try:
+            if not records:
+                raise ValueError("empty subnet identity snapshot")
             identity_events = reconcile_identity_epochs(
                 records,
                 args.output_dir,
@@ -230,6 +251,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         written = write_resolution_outputs(document, args.output_dir)
         _load_env_file(args.env_file)
         token = token_from_env(args.token_env)
+
+        def verify_identities() -> None:
+            try:
+                latest = list(provider.fetch(netuids=args.netuid))
+            except Exception as exc:
+                raise RuntimeError("could not verify identities before publication") from exc
+            if {identity_epoch(r) for r in latest} != {identity_epoch(r) for r in records}:
+                write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
+                    "status": "failed", "reason": "identity changed during crawl",
+                })
+                raise RuntimeError("identity changed during crawl")
+
         report = crawl_resolved_subnets(
             document,
             output_dir=args.output_dir,
@@ -247,6 +280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             workers=args.workers,
             fail_fast=args.fail_fast,
             commit_changes_filtration_level=args.commit_changes_filtration_level,
+            verify_identities=verify_identities if args.verify_identities else None,
         )
         skipped_inaccessible = getattr(report, "skipped_inaccessible", [])
         skipped_attribution = getattr(report, "skipped_attribution", [])
@@ -264,10 +298,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         report_path = getattr(report, "report_path", None)
         if report_path:
             print(report_path)
-        return _crawl_exit_code(report, fail_fast=args.fail_fast)
+        exit_code = _crawl_exit_code(report, fail_fast=args.fail_fast)
+        if exit_code == 1 and published_scores(args.output_dir) is None:
+            write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
+                "status": "failed", "reason": "crawl aborted or all crawled subnets failed",
+            })
+        return exit_code
 
-    parser.error(f"Unknown command {args.command!r}")
-    return 2
+    raise ValueError(f"Unknown command {args.command!r}")
 
 
 def _crawl_exit_code(report: SubnetCrawlReport, *, fail_fast: bool) -> int:

@@ -387,6 +387,7 @@ def test_crawl_cli_resolves_writes_manifests_and_crawls_each_subnet(monkeypatch,
                 "ref_scope": "default-branch",
                 "workers": 2,
                 "fail_fast": False,
+                "verify_identities": None,
                 "commit_changes_filtration_level": CommitChangesFiltrationLevel.SOURCE_LIKE,
             },
         )

@@ -2,19 +2,20 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .activity_filter import is_credited_change
 from .atomic_io import write_json_atomic
 from .attribution import target_attribution_rejection, targets_attribution_rejection
+from .credit import MOMENTUM_WINDOW_DAYS, Window, credited_commits, json_rows, utc_timestamp
 from .models import CreditExclusion
 from .resolver import ResolutionDocument
 
 SCORE_SCHEMA_VERSION = "tao-git-crawl-score-v3"
 GIT_CRAWL_ACTIVITY_SCHEMA_VERSION = "git-crawl-activity-v1"
-MOMENTUM_WINDOW_DAYS = 30
 
 SCORE_WEIGHTS = {
     "active_days": 0.35,
@@ -61,8 +62,17 @@ def write_score_outputs(document: ResolutionDocument, output_dir: str | Path) ->
     score_document = build_score_document(document, output_path)
     written: list[Path] = []
     aggregate_path = output_path / "subnet-scores.json"
-    write_json_atomic(aggregate_path, score_document)
-    written.append(aggregate_path)
+    report = _mapping(_read_json_optional(output_path / "crawl-report.json"))
+    if report.get("status") in {"running", "failed"} or report.get("pending_count") or report.get("failed"):
+        raise ValueError("cannot publish an incomplete crawl")
+    if not score_document["scores"]:
+        raise ValueError("cannot publish an empty ranking")
+    run_id = report.get("run_id") or uuid4().hex
+    score_document.update(run_id=run_id, complete=True, pending_count=0, published_at=datetime.now(UTC).isoformat())
+    inaccessible = _netuid_set(report.get("skipped_inaccessible"))
+    for row in score_document["scores"]:
+        if row["status"] == "no_crawl" or (row["status"] == "crawl_failed" and row["netuid"] not in inaccessible):
+            raise ValueError("cannot publish scores with missing or failed crawl output")
 
     for score in score_document["scores"]:
         if not isinstance(score, dict):
@@ -70,10 +80,13 @@ def write_score_outputs(document: ResolutionDocument, output_dir: str | Path) ->
         netuid = score.get("netuid")
         if not isinstance(netuid, int):
             continue
+        score.update(snapshot_id=run_id, epoch_id=document.identity_epoch_for_netuid(netuid))
         subnet_path = output_path / "subnets" / str(netuid) / "score.json"
         write_json_atomic(subnet_path, score)
         written.append(subnet_path)
 
+    write_json_atomic(aggregate_path, score_document)
+    written.append(aggregate_path)
     return written
 
 
@@ -114,6 +127,7 @@ def build_score_document(document: ResolutionDocument, output_dir: str | Path) -
 
 
 def _scoring_window_from_outputs(inputs: list[SubnetScoreInput], output_dir: Path) -> dict[str, object]:
+    anchors: set[str] = set()
     since_values: set[str] = set()
     until_values: set[str] = set()
     summary_count = 0
@@ -127,6 +141,8 @@ def _scoring_window_from_outputs(inputs: list[SubnetScoreInput], output_dir: Pat
         if not isinstance(summary, dict):
             continue
         summary_count += 1
+        if anchor := _date_string(summary.get("score_as_of")):
+            anchors.add(anchor)
         activity = _read_json_optional(crawl_dir / "activity.json")
         activity_dict = activity if isinstance(activity, dict) else None
         history_since = _date_string(_activity_metadata(summary, activity_dict, "history_since"))
@@ -151,7 +167,7 @@ def _scoring_window_from_outputs(inputs: list[SubnetScoreInput], output_dir: Pat
     explicit_until = _single_value(until_values) if source == "crawl_history" else None
     score_until = explicit_until if explicit_until is not None else None
     if score_since is not None and score_until is None:
-        score_until = _today_utc().isoformat()
+        score_until = _single_value(anchors) or _today_utc().isoformat()
 
     return {
         "scoring_window_days": _days_between_dates(score_since, score_until),
@@ -259,6 +275,8 @@ def _score_input_for_netuid(
             raw_metrics=dict(ZERO_METRICS),
         )
 
+    if "score_as_of" not in summary:
+        summary["score_as_of"] = _today_utc().isoformat()
     metrics = _credited_metrics_from_outputs(
         subnet_dir,
         summary,
@@ -304,6 +322,7 @@ def _credited_metrics_from_outputs(
     credited_lines_added = _number(fallback_credited_totals.get("lines_added"))
     avg_commits_per_active_day = credited_commits / active_days if active_days > 0 else 0.0
     momentum_metrics = _aggregate_momentum_metrics(
+        subnet_dir / "crawl",
         summary,
         None,
         credited_commits=credited_commits,
@@ -352,6 +371,7 @@ def _credited_metrics_from_activity_json(
     if credited_repo_count is None:
         credited_repo_count = _credited_repo_count_from_repo_days(crawl_dir)
     momentum_metrics = _aggregate_momentum_metrics(
+        crawl_dir,
         summary,
         activity,
         credited_commits=credited_commits,
@@ -381,119 +401,22 @@ def _credited_metrics_from_jsonl(
     if not commits_path.exists() or not file_changes_path.exists():
         return None
 
-    credited_change_stats_by_commit: dict[tuple[str, str], dict[str, float]] = {}
-    credited_paths_by_commit: dict[tuple[str, str], set[str]] = {}
-
-    with file_changes_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if not isinstance(row, dict) or not is_credited_change(row, exclusions):
-                continue
-            commit_key = _commit_key(row)
-            path = _file_change_path(row)
-            if commit_key is None or path is None:
-                continue
-            seen_paths = credited_paths_by_commit.setdefault(commit_key, set())
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
-            commit_stats = credited_change_stats_by_commit.setdefault(
-                commit_key,
-                {"file_changes": 0.0, "lines_added": 0.0},
-            )
-            commit_stats["file_changes"] += 1.0
-            commit_stats["lines_added"] += max(
-                _number_from_keys(row, "additions", "lines_added"),
-                0.0,
-            )
-
-    credited_commits = 0
-    credited_commit_keys: set[tuple[str, str]] = set()
-    active_days: set[str] = set()
-    contributors: set[str] = set()
-    momentum_since, momentum_until = _momentum_date_window(summary, None)
-    history_since, history_until, history_until_inclusive = _history_timestamp_window(summary, None)
-    momentum_commit_keys: set[tuple[str, str]] = set()
-    momentum_active_days: set[str] = set()
-    seen_commits: set[tuple[str, str]] = set()
-    with commits_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                continue
-            commit_key = _commit_key(row)
-            if (
-                commit_key is None
-                or commit_key not in credited_change_stats_by_commit
-                or commit_key in seen_commits
-            ):
-                continue
-            authored_at = _authored_timestamp(row.get("authored_at"))
-            if authored_at is None or not _is_timestamp_in_history_range(
-                authored_at,
-                history_since,
-                history_until,
-                until_inclusive=history_until_inclusive,
-            ):
-                continue
-            seen_commits.add(commit_key)
-            credited_commit_keys.add(commit_key)
-            credited_commits += 1
-            authored_day = authored_at.date().isoformat()
-            active_days.add(authored_day)
-            contributors.add(_contributor_key(row))
-            if _is_day_in_range(authored_day, momentum_since, momentum_until):
-                momentum_commit_keys.add(commit_key)
-                momentum_active_days.add(authored_day)
-
-    credited_file_changes = sum(
-        credited_change_stats_by_commit[commit_key]["file_changes"]
-        for commit_key in credited_commit_keys
-    )
-    credited_lines_added = sum(
-        credited_change_stats_by_commit[commit_key]["lines_added"]
-        for commit_key in credited_commit_keys
-    )
-    credited_repos = {commit_key[0].lower() for commit_key in credited_commit_keys}
-    active_day_count = float(len(active_days))
-    has_credited_activity = credited_file_changes > 0 or credited_commits > 0 or credited_lines_added > 0
-    momentum_commits = float(len(momentum_commit_keys))
-    momentum_active_day_count = float(len(momentum_active_days))
-    momentum_file_changes = sum(
-        (
-            credited_change_stats_by_commit.get(commit_key, {}).get("file_changes", 0.0)
-            for commit_key in momentum_commit_keys
-        ),
-        0.0,
-    )
-    momentum_lines_added = sum(
-        (
-            credited_change_stats_by_commit.get(commit_key, {}).get("lines_added", 0.0)
-            for commit_key in momentum_commit_keys
-        ),
-        0.0,
-    )
+    window = Window.from_summary(summary)
+    commits = credited_commits(crawl_dir, window, exclusions)
+    days = {commit.day for commit in commits}
+    recent = [commit for commit in commits if window.in_momentum(commit.day)]
+    recent_days = {commit.day for commit in recent}
     return {
-        "avg_credited_commits_per_active_day": credited_commits / active_day_count if active_day_count > 0 else 0.0,
-        "credited_file_changes": credited_file_changes,
-        "active_days": active_day_count,
-        "credited_lines_added": credited_lines_added,
-        "repos_crawled": _repo_count_with_credited_activity(
-            summary,
-            has_credited_activity,
-            float(len(credited_repos)) if credited_repos else None,
-        ),
-        "distinct_contributors": float(len(contributors)),
-        "momentum_30d_active_days": momentum_active_day_count,
-        "momentum_30d_avg_credited_commits_per_active_day": (
-            momentum_commits / momentum_active_day_count if momentum_active_day_count > 0 else 0.0
-        ),
-        "momentum_30d_credited_file_changes": momentum_file_changes,
-        "momentum_30d_credited_lines_added": momentum_lines_added,
+        "avg_credited_commits_per_active_day": len(commits) / len(days) if days else 0.0,
+        "credited_file_changes": sum((c.stats["file_changes"] for c in commits), 0.0),
+        "active_days": float(len(days)),
+        "credited_lines_added": sum((c.stats["lines_added"] for c in commits), 0.0),
+        "repos_crawled": float(len({c.repo.lower() for c in commits})),
+        "distinct_contributors": float(len({c.contributor for c in commits})),
+        "momentum_30d_active_days": float(len(recent_days)),
+        "momentum_30d_avg_credited_commits_per_active_day": len(recent) / len(recent_days) if recent_days else 0.0,
+        "momentum_30d_credited_file_changes": sum((c.stats["file_changes"] for c in recent), 0.0),
+        "momentum_30d_credited_lines_added": sum((c.stats["lines_added"] for c in recent), 0.0),
     }
 
 
@@ -662,6 +585,7 @@ def _rounded_metrics(metrics: dict[str, float]) -> dict[str, float]:
 
 
 def _aggregate_momentum_metrics(
+    crawl_dir: Path,
     summary: dict[str, object],
     upstream_activity: dict[str, object] | None,
     *,
@@ -670,7 +594,10 @@ def _aggregate_momentum_metrics(
     credited_file_changes: float,
     credited_lines_added: float,
 ) -> dict[str, float]:
-    if not _aggregate_window_is_within_days(summary, upstream_activity, MOMENTUM_WINDOW_DAYS):
+    metadata = dict(summary)
+    for key in ("history_since", "history_until"):
+        metadata[key] = _activity_metadata(summary, upstream_activity, key)
+    if not _aggregate_within_momentum(crawl_dir, Window.from_summary(metadata), active_days):
         return _zero_momentum_metrics()
     return {
         "momentum_30d_active_days": active_days,
@@ -686,63 +613,19 @@ def _zero_momentum_metrics() -> dict[str, float]:
     return {metric: 0.0 for metric in MOMENTUM_30D_WEIGHTS}
 
 
-def _aggregate_window_is_within_days(
-    summary: dict[str, object],
-    upstream_activity: dict[str, object] | None,
-    days: int,
-) -> bool:
-    score_since = _date_string(_activity_metadata(summary, upstream_activity, "history_since"))
-    if score_since is None:
-        return False
-    score_until = _date_string(_activity_metadata(summary, upstream_activity, "history_until"))
-    if score_until is None:
-        score_until = _today_utc().isoformat()
-    span = _days_between_dates(score_since, score_until)
-    return span is not None and span <= days
-
-
-def _momentum_date_window(
-    summary: dict[str, object],
-    upstream_activity: dict[str, object] | None,
-) -> tuple[date, date]:
-    until_text = _date_string(_activity_metadata(summary, upstream_activity, "history_until"))
-    until_date = _date_from_day_string(until_text) if until_text is not None else None
-    if until_date is None:
-        # No explicit upper bound means the current UTC day is still in scope.
-        until_date = _today_utc() + timedelta(days=1)
-    return until_date - timedelta(days=MOMENTUM_WINDOW_DAYS), until_date
-
-
-def _is_day_in_range(day: str | None, since: date, until: date) -> bool:
-    day_date = _date_from_day_string(day)
-    return day_date is not None and since <= day_date < until
-
-
-def _history_timestamp_window(
-    summary: dict[str, object],
-    upstream_activity: dict[str, object] | None,
-) -> tuple[datetime | None, datetime, bool]:
-    since = _metadata_timestamp(_activity_metadata(summary, upstream_activity, "history_since"))
-    explicit_until = _metadata_timestamp(
-        _activity_metadata(summary, upstream_activity, "history_until")
-    )
-    if explicit_until is not None:
-        return since, explicit_until, True
-    tomorrow = _today_utc() + timedelta(days=1)
-    implicit_until = datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=UTC)
-    return since, implicit_until, False
-
-
-def _is_timestamp_in_history_range(
-    authored_at: datetime,
-    since: datetime | None,
-    until: datetime,
-    *,
-    until_inclusive: bool,
-) -> bool:
-    if since is not None and authored_at < since:
-        return False
-    return authored_at <= until if until_inclusive else authored_at < until
+def _aggregate_within_momentum(crawl_dir: Path, window: Window, active_days: float) -> bool:
+    # The inclusive explicit history end is already outside the half-open
+    # momentum interval. Only observed days can rule out activity on that date.
+    days_path = crawl_dir / "org_days.jsonl"
+    if days_path.exists():
+        days = set()
+        for row in json_rows(days_path):
+            stamp = utc_timestamp(row.get("date"))
+            if stamp is None or not window.in_momentum(stamp.date()):
+                return False
+            days.add(stamp.date())
+        return len(days) == active_days and bool(days)
+    return not window.inclusive and window.since is not None and window.in_momentum(window.since.date())
 
 
 def _today_utc() -> date:
@@ -782,40 +665,8 @@ def _scoring_window_source(
 
 
 def _date_string(value: object) -> str | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    try:
-        timestamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        try:
-            return date.fromisoformat(text[:10]).isoformat()
-        except ValueError:
-            return None
-    if timestamp.tzinfo is not None and timestamp.utcoffset() is not None:
-        timestamp = timestamp.astimezone(UTC)
-    return timestamp.date().isoformat()
-
-
-def _metadata_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        timestamp = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-        timestamp = timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC)
-
-
-def _date_from_day_string(value: str | None) -> date | None:
-    if value is None:
-        return None
-    try:
-        return date.fromisoformat(value[:10])
-    except ValueError:
-        return None
+    stamp = utc_timestamp(value)
+    return stamp.date().isoformat() if stamp else None
 
 
 def _days_between_dates(since: str | None, until: str | None) -> int | None:
@@ -913,47 +764,5 @@ def _number_from_keys(values: dict[str, Any], *keys: str) -> float:
     return 0.0
 
 
-def _commit_key(row: dict[str, object]) -> tuple[str, str] | None:
-    repo = _text_key(row.get("repo"))
-    sha = _text_key(row.get("sha"))
-    if not sha:
-        sha = _text_key(row.get("commit_sha"))
-    if not repo or not sha:
-        return None
-    return repo, sha
-
-
 def _text_key(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
-
-
-def _file_change_path(row: dict[str, object]) -> str | None:
-    path = row.get("path")
-    if not isinstance(path, str) or not path:
-        path = row.get("filename")
-    return path if isinstance(path, str) and path else None
-
-
-def _authored_timestamp(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        authored_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if authored_at.tzinfo is None or authored_at.utcoffset() is None:
-            authored_at = authored_at.replace(tzinfo=UTC)
-        return authored_at.astimezone(UTC)
-    except ValueError:
-        return None
-
-
-def _contributor_key(row: dict[str, object]) -> str:
-    login = row.get("author_login")
-    if isinstance(login, str) and login.strip():
-        return f"login:{login.strip().lower()}"
-    email = row.get("author_email")
-    if isinstance(email, str) and email.strip():
-        return f"email:{email.strip().lower()}"
-    name = row.get("author_name")
-    if isinstance(name, str) and name.strip():
-        return f"name:{name.strip()}"
-    return "unknown"

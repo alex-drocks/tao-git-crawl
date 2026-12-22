@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -116,6 +117,8 @@ def resolve_subnets(
     identity_epochs: dict[int, str] = {}
     credit_exclusions: dict[int, tuple[CreditExclusion, ...]] = {}
     for record in records:
+        if record.netuid in identity_epochs:
+            raise ValueError(f"Duplicate subnet netuid {record.netuid}")
         identity_epochs[record.netuid] = identity_epoch(record).epoch_id
         override = resolver_config.subnet_overrides.get(record.netuid)
         if override is not None and override.exclusions:
@@ -158,16 +161,36 @@ def resolve_subnets(
 def write_resolution_outputs(document: ResolutionDocument, output_dir: str | Path) -> list[Path]:
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
+    targets_path = output_path / "subnet-targets.json"
+    scores_path = output_path / "subnet-scores.json"
+    if scores_path.exists():
+        try:
+            unchanged = json.loads(targets_path.read_text(encoding="utf-8")) == document.to_dict()
+        except (OSError, ValueError):
+            unchanged = False
+        if not unchanged:
+            scores_path.unlink()
     files = [
-        (output_path / "subnet-targets.json", document.to_dict()),
+        (targets_path, document.to_dict()),
         (output_path / "repository-manifest.json", document.git_crawl_repository_manifest),
         (output_path / "owner-targets.json", [target.to_dict() for target in document.owner_targets]),
         (output_path / "unresolved.json", [item.to_dict() for item in document.unresolved]),
     ]
     written: list[Path] = []
-    for path, payload in files:
-        write_json_atomic(path, payload)
+
+    def write(path: Path, payload: object) -> None:
+        # Preserve the overview cache for an unchanged published population.
         written.append(path)
+        if path.is_file():
+            try:
+                if json.loads(path.read_text(encoding="utf-8")) == payload:
+                    return
+            except ValueError:
+                pass
+        write_json_atomic(path, payload)
+
+    for path, payload in files:
+        write(path, payload)
     for netuid in document.netuids:
         subnet_document = document.for_netuid(netuid)
         subnet_dir = output_path / "subnets" / str(netuid)
@@ -178,8 +201,7 @@ def write_resolution_outputs(document: ResolutionDocument, output_dir: str | Pat
             (subnet_dir / "unresolved.json", [item.to_dict() for item in subnet_document.unresolved]),
         ]
         for path, payload in subnet_files:
-            write_json_atomic(path, payload)
-            written.append(path)
+            write(path, payload)
     return written
 
 
