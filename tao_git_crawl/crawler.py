@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -115,6 +116,15 @@ class SubnetCrawlSuccess:
         }
 
 
+@dataclass(frozen=True)
+class _DeferredCrawlState:
+    """The part of a crawl result needed to save its state, without holding its commit rows."""
+
+    org: str
+    run: Any
+    repo_state_updates: list[Any]
+
+
 @dataclass
 class SubnetCrawlReport:
     succeeded: list[SubnetCrawlSuccess]
@@ -201,6 +211,7 @@ def crawl_resolved_subnets(
         pending=set(document.netuids) - set(unresolved),
         total=len(document.netuids),
     )
+    deferred_states: list[_DeferredCrawlState] = []
     as_of = scoring._today_utc().isoformat()
     stage = output_path / ".pending-crawl"
 
@@ -305,8 +316,8 @@ def crawl_resolved_subnets(
                     workers=workers,
                     fail_fast=fail_fast,
                     commit_changes_filtration_level=commit_changes_filtration_level,
-                    # Like the git-crawl CLI, advance incremental repo state only after outputs are
-                    # written, so a failed write does not drop those commits from the next delta.
+                    # Advance incremental repo state only after publication, so an unpublished
+                    # crawl does not drop its commits from the next delta.
                     finalize_state=state_db is None,
                 )
                 subnet_output_dir = stage / "subnets" / str(netuid) / "crawl"
@@ -339,7 +350,9 @@ def crawl_resolved_subnets(
                         )
                     raise
                 if state_db:
-                    result = finalize_crawl_state(result, state_db)
+                    deferred_states.append(
+                        _DeferredCrawlState(result.org, result.run, result.repo_state_updates)
+                    )
                 success = SubnetCrawlSuccess(
                     netuid=netuid,
                     target_label=target_label,
@@ -399,12 +412,42 @@ def crawl_resolved_subnets(
             ]
             report.status = "complete"
         publish_progress()
+        try:
+            _finalize_deferred_states(deferred_states, state_db, published=report.status == "complete")
+        except Exception as exc:
+            raise RuntimeError(f"could not save incremental crawl state: {redact_text(exc)}") from exc
         return report
     except (Exception, KeyboardInterrupt):
         if report.status != "complete":
             report.status = "failed"
             publish_progress()
+            with suppress(Exception):  # Keep the original error. Unsaved heads only repeat commits.
+                _finalize_deferred_states(deferred_states, state_db, published=False)
         raise
+
+
+def _finalize_deferred_states(
+    states: list[_DeferredCrawlState],
+    state_db: str | Path | None,
+    *,
+    published: bool,
+) -> None:
+    """Record finished runs, advancing repo heads only for output that was published."""
+    while states:
+        state = states.pop(0)
+        if not published:
+            finalize_crawl_state(
+                state,
+                state_db,
+                status="failed",
+                error_message="crawl output was not published",
+                update_repo_states=False,
+            )
+        elif state.run.status == "success":
+            finalize_crawl_state(state, state_db)
+        else:
+            # A partial crawl scores zero and its output is discarded.
+            finalize_crawl_state(state, state_db, update_repo_states=False)
 
 
 def _retry_write(write: Callable[[], object]) -> None:

@@ -128,7 +128,8 @@ without operator recovery or a successful subsequent crawl.
 
 A refresh writes new data under `.pending-crawl/` on the output volume. Allow space for the previous and next
 crawl. The CLI locks the output directory against concurrent writers. The default scheduler rechecks live identities
-before publication and retries detected changes. Publication briefly uses the same sentinel while swapping the
+before publication and retries detected changes. If the chain is unreachable, it retries the check for about two
+minutes, then discards the new crawl and keeps the previous verified ranking. Publication briefly uses the same sentinel while swapping the
 subnet tree and replacing the aggregate last. The next crawl recovers an interrupted swap.
 
 When every subnet has a final outcome, a run with both successes and explicit subnet failures publishes the
@@ -454,8 +455,8 @@ top-level `registered_at` block from `NetworkRegisteredAt`; crawling fails close
 contains crawl data. The top-level `registration_block` alias is accepted. Nested identity fields never set the
 registration. Duplicate netuids, repeated JSON keys and conflicting aliases are rejected before reconciliation.
 JSON inputs are scoped, so omitted netuids are not archived as deregistered. Use a separate `--output-dir` for a
-`--netuid` selection or JSON subset. The CLI refuses a scoped crawl that would omit any published netuid before
-changing registrations, targets or crawl progress. A full live crawl still reconciles deregistered slots.
+`--netuid` selection or JSON subset. The CLI refuses a scoped crawl that would omit any published or previously
+crawled netuid, even while no ranking is published, before changing registrations, targets or crawl progress. A full live crawl still reconciles deregistered slots.
 
 The default Finney endpoint is `wss://entrypoint-finney.opentensor.ai:443`. Use `--endpoint` for a self-hosted or archive node.
 Live resolution covers every active subnet in `NetworksAdded`; JSON resolution keeps every listed netuid from `1` up to
@@ -487,6 +488,7 @@ tao-git-crawl crawl \
 
 For investor-facing score output, omit `--state-db` so each crawl output covers the complete selected `--since` window.
 Use `--state-db` only when you intentionally want incremental default-branch output from the previous stored heads.
+Stored heads advance only after a subnet's output is published, so the next run repeats the commits of a failed one.
 
 The pinned upstream `git-crawl` can count a shallow mirror's boundary as a full import or return zero activity for a
 missing advertised default branch. Use full mirrors and verify the advertised branch when investigating unexpected

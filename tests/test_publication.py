@@ -2,11 +2,13 @@
 
 import json
 import os
+import subprocess
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from git_crawl.github import RepoInfo
 
 from tao_git_crawl import api, cli, crawler, scheduler, scoring
 from tao_git_crawl.providers import JsonSubnetIdentityProvider
@@ -50,7 +52,9 @@ def run(tmp_path, monkeypatch):
         if netuid in state.fail:
             raise RuntimeError("offline failure")
         return SimpleNamespace(
+            org=target,
             run=SimpleNamespace(status="success", run_id=f"run-{netuid}"),
+            repo_state_updates=[],
             repositories=repositories,
             netuid=netuid,
             target=target,
@@ -534,3 +538,159 @@ def test_snapshot_cutoff_survives_midnight_in_crawl_and_api_cache(run, monkeypat
         api._OVERVIEW_CACHE.clear()
     assert run.invoke() == 0
     assert_snapshot(run.output, run.lines)
+
+
+def flaky_fetch(monkeypatch, failing):
+    """Fail the given 1-based identity reads. Return the call log and the retry delays."""
+    fetch = JsonSubnetIdentityProvider.fetch
+    calls, delays = [], []
+
+    def flaky(self, netuids=None):
+        calls.append(1)
+        if failing(len(calls)):
+            raise ConnectionError("rpc down")
+        return fetch(self, netuids)
+
+    monkeypatch.setattr(JsonSubnetIdentityProvider, "fetch", flaky)
+    monkeypatch.setattr(cli.time, "sleep", delays.append)
+    return calls, delays
+
+
+def test_identity_check_survives_a_brief_outage(run, monkeypatch):
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    run.lines[1] = 700
+    calls, delays = flaky_fetch(monkeypatch, lambda n: n in (2, 3))
+    assert run.invoke("--verify-identities") == 0
+    assert len(calls) == 4 and delays == [5, 15]
+    assert assert_snapshot(run.output, run.lines) != old
+
+
+@pytest.mark.parametrize("known_baseline", [True, False])
+@pytest.mark.parametrize("first_failure", [1, 2])
+def test_chain_outage_keeps_the_verified_ranking(run, monkeypatch, tmp_path, known_baseline, first_failure):
+    # The outage starts before the crawl or during it, and outlasts the scheduler's own poll.
+    assert run.invoke() == 0
+    old = assert_snapshot(run.output, run.lines)
+    current = scheduler._identity_fingerprint(list(JsonSubnetIdentityProvider(run.fixture).fetch()))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: None)
+    monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: run.invoke("--verify-identities"))
+    flaky_fetch(monkeypatch, lambda n: n >= first_failure)
+    run.lines[1] = 700
+    baseline = current if known_baseline else None
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, baseline) == (1, baseline)
+    assert not (run.output / "identity-reconciliation.json").exists()
+    assert assert_snapshot(run.output, {1: 3, 2: 30}) == old
+
+
+def test_chain_outage_does_not_restore_a_ranking_known_to_be_outdated(run, monkeypatch, tmp_path):
+    assert run.invoke() == 0
+    changed = ((1, 55, "Replacement", ("team/new", "", "", "", "")),)
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: None)
+    monkeypatch.setattr(scheduler, "run_crawl", lambda log_dir: 1)
+    assert scheduler._run_crawl_with_identity_guard(tmp_path, changed)[0] == 1
+    get(run.output, "/api/scores", 503)
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_first_poll_after_outage_is_compared_with_the_retained_ranking(run, monkeypatch, changed):
+    assert run.invoke() == 0
+    current = scheduler._identity_fingerprint(list(JsonSubnetIdentityProvider(run.fixture).fetch()))
+    if changed:
+        current = ((1, 55, "Replacement", ("team/new", "", "", "", "")), *current[1:])
+    clock = [0]
+    monkeypatch.setattr(scheduler.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(scheduler.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(scheduler, "_fetch_live_identity_fingerprint_safely", lambda: current)
+    assert scheduler._wait_for_crawl_trigger(3600, 900, None) == (changed, current)
+    assert clock[0] == (900 if changed else 3600)
+
+
+def test_scoped_crawl_cannot_publish_while_the_full_ranking_is_withheld(run, capsys):
+    assert run.invoke() == 0
+    replacement = [{**ROWS[0], "registered_at": 44}, *ROWS[1:]]
+    run.fail = {1, 2}
+    assert run.invoke(rows=replacement) == 1
+    assert not (run.output / "subnet-scores.json").exists()
+    run.fail.clear()
+    assert run.invoke("--netuid", "1", rows=replacement) == 1
+    assert "separate --output-dir" in capsys.readouterr().err
+    get(run.output, "/api/scores", 503)
+    # An interrupted first swap can leave the markers only in the tree set aside.
+    (run.output / "subnets").rename(run.output / ".previous-subnets")
+    assert run.invoke("--netuid", "1", rows=replacement) == 1
+    (run.output / ".previous-subnets").rename(run.output / "subnets")
+    assert run.invoke(rows=replacement) == 0
+    assert len(get(run.output, "/api/scores")["scores"]) == 3
+
+
+def test_partial_crawl_does_not_advance_incremental_state(run, monkeypatch, tmp_path):
+    acquire = crawler.crawl_repositories
+    finalized = {}
+
+    def partial(target, *args, **kwargs):
+        result = acquire(target, *args, **kwargs)
+        result.run.status = "partial" if result.netuid == 1 else "success"
+        return result
+
+    monkeypatch.setattr(crawler, "crawl_repositories", partial)
+    monkeypatch.setattr(
+        crawler, "finalize_crawl_state", lambda state, db, **kwargs: finalized.update({state.run.run_id: kwargs})
+    )
+    assert run.invoke("--state-db", str(tmp_path / "state.sqlite")) == 3
+    assert finalized == {"run-1": {"update_repo_states": False}, "run-2": {}}
+
+
+def test_state_error_after_publication_keeps_the_new_ranking(run, monkeypatch, tmp_path, capsys):
+    def locked(*args, **kwargs):
+        raise Exception("database is locked")
+
+    monkeypatch.setattr(crawler, "finalize_crawl_state", locked)
+    assert run.invoke("--state-db", str(tmp_path / "state.sqlite")) == 1
+    assert "could not save incremental crawl state: database is locked" in capsys.readouterr().err
+    assert_snapshot(run.output, run.lines)
+
+
+def test_unpublished_incremental_crawl_repeats_its_commits(tmp_path, monkeypatch):
+    # Real Git history and SQLite state, with only GitHub discovery replaced.
+    source, output, fixture = tmp_path / "source", tmp_path / "output", tmp_path / "input.json"
+
+    def git(*args):
+        identity = ["-c", "user.name=Dev", "-c", "user.email=dev@example.com", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "-C", str(source), *identity, *args], check=True, capture_output=True)
+
+    def commit(name):
+        (source / name).write_text("x = 1\n")
+        git("add", ".")
+        git("commit", "-m", name)
+
+    source.mkdir()
+    git("init", "-b", "main")
+    commit("first.py")
+    repo = RepoInfo(
+        name="one", full_name="team/one", clone_url=source.as_uri(), ssh_url="", default_branch="main",
+        pushed_at=None, archived=False, fork=False, private=False, language=None,
+    )
+    fixture.write_text(json.dumps(ROWS[:1]))
+    monkeypatch.setattr(cli, "_resolver_config_from_args", lambda args: None)
+    monkeypatch.setattr(cli, "token_from_env", lambda name: None)
+    monkeypatch.setattr(crawler, "list_repositories_from_urls", lambda urls, **kwargs: [repo])
+    command = [
+        "crawl", "--from-json", str(fixture), "--output-dir", str(output), "--cache-dir", str(tmp_path / "cache"),
+        "--state-db", str(tmp_path / "state.sqlite"),
+    ]
+
+    def paths():
+        return [row["path"] for row in get(output, "/api/subnets/1/file-changes")["data"]]
+
+    assert cli.main(command) == 0
+    assert paths() == ["first.py"]
+    commit("second.py")
+    with monkeypatch.context() as patch:
+        flaky_fetch(patch, lambda n: n > 1)
+        assert cli.main([*command, "--verify-identities"]) == 1
+    assert paths() == ["first.py"]
+    assert cli.main(command) == 0
+    assert paths() == ["second.py"]
+    assert cli.main(command) == 0
+    assert paths() == []

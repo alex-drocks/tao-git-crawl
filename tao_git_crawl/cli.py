@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -23,7 +24,7 @@ from .providers import (
     JsonSubnetIdentityProvider,
     SubstrateSubnetIdentityProvider,
 )
-from .publication import output_writer, published_scores, recover_publication
+from .publication import PREVIOUS_SUBNETS_DIRNAME, output_writer, published_scores, recover_publication
 from .registry import (
     RegistryError,
     load_registry,
@@ -33,6 +34,9 @@ from .resolver import resolve_subnets, write_resolution_outputs
 
 # A complete ranking was published with explicit per-subnet failures.
 EXIT_SUBNET_FAILURES = 3
+
+# A brief RPC outage must not discard a finished crawl.
+IDENTITY_CHECK_RETRY_DELAYS = (5, 15, 30, 60)
 
 
 def _add_resolution_arguments(parser: argparse.ArgumentParser) -> None:
@@ -259,10 +263,15 @@ def _run(args: argparse.Namespace) -> int:
         token = token_from_env(args.token_env)
 
         def verify_identities() -> None:
-            try:
-                latest = list(provider.fetch(netuids=args.netuid))
-            except Exception as exc:
-                raise RuntimeError("could not verify identities before publication") from exc
+            for delay in (*IDENTITY_CHECK_RETRY_DELAYS, None):
+                try:
+                    latest = list(provider.fetch(netuids=args.netuid))
+                    break
+                except Exception as exc:
+                    if delay is None:
+                        raise RuntimeError("could not verify identities before publication") from exc
+                    print(f"identity check failed, retrying in {delay}s: {exc}", file=sys.stderr)
+                    time.sleep(delay)
             if {identity_epoch(r) for r in latest} != {identity_epoch(r) for r in records}:
                 write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
                     "status": "failed", "reason": "identity changed during crawl",
@@ -316,15 +325,21 @@ def _run(args: argparse.Namespace) -> int:
 
 def _check_crawl_scope(output: Path, requested: set[int]) -> None:
     """Check membership under the writer lock before swap recovery or registration changes."""
+    # The scores file is absent while a ranking is withheld, so the registration
+    # markers of earlier crawls also count. An interrupted swap may hold them aside.
+    subnets = output / "subnets"
+    if not subnets.exists():
+        subnets = output / PREVIOUS_SUBNETS_DIRNAME
+    known = {int(path.parent.name) for path in subnets.glob("*/identity-epoch.json") if path.parent.name.isdigit()}
     try:
         previous = json.loads((output / "subnet-scores.json").read_text(encoding="utf-8"))
-        published = {row["netuid"] for row in previous["scores"]}
+        known |= {row["netuid"] for row in previous["scores"]}
     except FileNotFoundError:
-        return
+        pass
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("cannot verify existing population. Choose a separate --output-dir.") from exc
-    if published - requested:
-        raise ValueError("refusing to replace published scores with a subset. Choose a separate --output-dir.")
+    if known - requested:
+        raise ValueError("refusing to replace a larger population with a subset. Choose a separate --output-dir.")
 
 
 def _crawl_exit_code(report: SubnetCrawlReport, *, fail_fast: bool) -> int:

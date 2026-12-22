@@ -14,7 +14,10 @@ Move entries into a dated version section when cutting the next tag.
 
 - Publish rankings and activity together after a complete crawl, including exit `3`. Failed subnets score zero
   without stale activity. Retain a verified snapshot during incomplete refreshes while its population and identities match.
-- Reject ambiguous JSON lifecycles and protect published rankings from standalone resolution and scoped overwrites.
+- Retry the identity check before publication, and keep the verified ranking when the chain is unreachable.
+- Advance incremental repository state only after publication, so a discarded crawl does not lose its commits.
+- Reject ambiguous JSON lifecycles and protect published rankings from standalone resolution and scoped overwrites,
+  including while the ranking is withheld.
 - Match credited detail feeds and aggregate momentum to the run's UTC window. Include upstream filtered skips once.
 
 ## [2.5.0] - 2026-12-18

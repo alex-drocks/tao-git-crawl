@@ -13,6 +13,8 @@ from pathlib import Path
 from .atomic_io import write_json_atomic
 from .identity_epochs import IDENTITY_EPOCH_SCHEMA_VERSION, IDENTITY_RECONCILIATION_FILENAME, epoch_scoped_target
 
+PREVIOUS_SUBNETS_DIRNAME = ".previous-subnets"
+
 
 @contextmanager
 def output_writer(output: Path) -> Iterator[None]:
@@ -99,7 +101,7 @@ def published_scores(output: Path) -> dict | None:
 def recover_publication(output: Path) -> None:
     """Recover an interrupted directory swap before reconciling a new set of epochs."""
     sentinel = output / IDENTITY_RECONCILIATION_FILENAME
-    previous = output / ".previous-subnets"
+    previous = output / PREVIOUS_SUBNETS_DIRNAME
     if not sentinel.exists():
         return
     marker = json.loads(sentinel.read_text(encoding="utf-8"))
@@ -117,7 +119,7 @@ def recover_publication(output: Path) -> None:
 def promote(output: Path, stage: Path, run_id: str) -> None:
     """Keep the old aggregate until the entire replacement tree is ready, then commit it last."""
     live = output / "subnets"
-    previous = output / ".previous-subnets"
+    previous = output / PREVIOUS_SUBNETS_DIRNAME
     sentinel = output / IDENTITY_RECONCILIATION_FILENAME
     if sentinel.exists():
         raise RuntimeError("identity reconciliation has not completed")

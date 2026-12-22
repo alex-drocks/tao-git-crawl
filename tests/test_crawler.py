@@ -64,8 +64,10 @@ def test_crawl_resolved_subnets_discovers_owner_repos_and_labels_metrics_by_subn
     def fake_crawl_repositories(target_label, repositories, **kwargs):
         calls["crawls"].append((target_label, [item.full_name for item in repositories], kwargs))
         return SimpleNamespace(
+            org=target_label,
             run=SimpleNamespace(status="success", run_id="test-run-0"),
             repositories=list(repositories),
+            repo_state_updates=[],
         )
 
     def fake_write_crawl_outputs(result, output_dir, *, write_json=True, write_csv_files=True):
@@ -76,6 +78,7 @@ def test_crawl_resolved_subnets_discovers_owner_repos_and_labels_metrics_by_subn
         return [summary_path]
 
     def fake_finalize_crawl_state(result, state_db, **kwargs):
+        assert (tmp_path / "out" / "subnet-scores.json").exists()
         calls["finalized"].append((state_db, kwargs, len(calls["writes"])))
         return result
 
@@ -123,7 +126,7 @@ def test_crawl_resolved_subnets_discovers_owner_repos_and_labels_metrics_by_subn
         )
     ]
     assert calls["writes"] == [(tmp_path / "out" / ".pending-crawl" / "subnets" / "64" / "crawl", True, False)]
-    # Incremental state is finalized only after the subnet's outputs were written.
+    # Incremental state is finalized only after the ranking was published.
     assert calls["finalized"] == [(tmp_path / "state" / "git-crawl.sqlite", {}, 1)]
     assert report.succeeded_netuids == [64]
     assert report.failed == []

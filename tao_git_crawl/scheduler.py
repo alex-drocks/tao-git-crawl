@@ -214,7 +214,12 @@ def _wait_for_crawl_trigger(
         current = _fetch_live_identity_fingerprint_safely()
         if current is None:
             continue
-        if latest is not None and current != latest:
+        if latest is None:
+            # Nothing to compare with after an outage except the retained ranking.
+            output = Path(_env("TAO_CRAWL_OUTPUT_DIR", "/data/output"))
+            if (output / "subnet-scores.json").exists() and not _matches_snapshot(output, current):
+                return True, current
+        elif current != latest:
             return True, current
         latest = current
 
@@ -252,24 +257,32 @@ def _run_crawl_with_identity_guard(
         # The CLI takes its own snapshots. It can see a different population
         # or attribution even when the scheduler's two polls happen to agree.
         published = (output / "subnet-scores.json").exists()
-        verified = observed_after is not None and published and _matches_snapshot(output, observed_after)
+        # An unreachable chain says nothing about a change. Fall back to the last
+        # known identities, or to the snapshot's own bindings if there are none.
+        known = observed_after if observed_after is not None else before
+        verified = published and (
+            _matches_snapshot(output, known) if known is not None else published_scores(output) is not None
+        )
         changed = observed_after is not None and (
             (before is not None and observed_after != before)
             or (exit_code in COMPLETED_CRAWL_EXIT_CODES and published and not verified)
         )
         if not changed and exit_code not in COMPLETED_CRAWL_EXIT_CODES:
             if verified:
-                logger.warning("Crawl failed. Retaining the verified snapshot for unchanged identities.")
-                return exit_code, observed_after
+                logger.warning(
+                    "Crawl failed. Retaining the verified snapshot: %s.",
+                    "identities are unchanged" if observed_after is not None else "live identities are unavailable",
+                )
+                return exit_code, known
             reason = (
                 f"guarded crawl exited with status {exit_code}; "
                 "score publication is disabled until a successful crawl completes"
             )
             logger.error(reason)
             _write_identity_guard_failure(reason)
-            return exit_code, observed_after if observed_after is not None else before
+            return exit_code, known
         if not changed:
-            return exit_code, observed_after if observed_after is not None else before
+            return exit_code, known
         if published and not verified:
             _write_identity_guard_failure("subnet identity changed during crawl")
         after = observed_after
