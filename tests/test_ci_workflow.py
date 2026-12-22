@@ -12,6 +12,8 @@ def test_ci_workflow_validates_package_build_and_offline_resolve_smoke():
     assert 'python-version: "3.12"' in content
     assert 'python -m pytest tests -q' in content
     assert 'python -m ruff check tao_git_crawl tests' in content
+    assert 'python -m pytest tests/test_docker_e2e.py -q' in content
+    assert 'TAO_GIT_CRAWL_DOCKER_E2E: "1"' in content
     assert 'python -m build' in content
     assert f"git-crawl @ {GIT_CRAWL_PIN}" in content
     assert 'git-crawl.git@v' not in content

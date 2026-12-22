@@ -68,7 +68,7 @@ Docker Compose environment:
 | -------- | ------- | ----------- |
 | `GITHUB_TOKEN` | required | GitHub personal access token |
 | `TAO_CRAWL_INTERVAL_SECONDS` | `86400` | Seconds between crawl runs |
-| `TAO_CRAWL_IDENTITY_CHECK_SECONDS` | `900` | Poll interval for live identity changes; `0` disables early reconciliation |
+| `TAO_CRAWL_IDENTITY_CHECK_SECONDS` | `900` | Poll interval for live identity changes; `0` disables all early crawls |
 | `TAO_CRAWL_NETWORK` | `finney` | Bittensor network preset |
 | `TAO_CRAWL_OUTPUT_DIR` | `/data/output` | Fixed Compose container path for crawl output |
 | `TAO_CRAWL_CACHE_DIR` | `/data/cache` | Fixed Compose container path for the bare git mirror cache |
@@ -128,11 +128,29 @@ without operator recovery or a successful subsequent crawl.
 
 A refresh writes new data under `.pending-crawl/` on the output volume. Allow space for the previous and next
 crawl. The CLI locks the output directory against concurrent writers. The default scheduler rechecks live identities
-before publication and retries detected changes. If the chain is unreachable, it retries the check for about two
-minutes, then discards the new crawl and keeps the previous verified ranking. Publication keeps the sentinel in
+before publication and retries detected changes. If the chain is unreachable at the start or the end of a crawl, it
+retries for about two minutes, then discards the new crawl and keeps the previous verified ranking. Publication keeps the sentinel in
 place while swapping the subnet tree, replacing the aggregate and marking the report complete. After an interrupted
 swap, the next crawl checks the recovered registrations before making scores available again. If storage errors
 prevent verification, the scheduler keeps the files and retries the comparison on a later poll.
+
+After a failed crawl, the scheduler tries again at the next successful identity poll if the chain was unreachable
+afterwards, if registration reconciliation or publication was interrupted, or if the crawl process was killed, for
+example when the machine ran out of memory. A chain endpoint that stops answering for 30 seconds counts as unreachable.
+
+A restart with `TAO_CRAWL_RUN_ON_START=false` also crawls at the first successful poll if the previous process left an
+interrupted reconciliation or publication, or stopped without leaving a ranking. Otherwise that poll compares live
+registrations with the published ranking.
+
+If the scheduler cannot read the sentinel, it preserves any existing transaction and can still create a missing guard.
+If it cannot hide a ranking whose registration changed, for example because the disk is full, it logs an error and
+does not start a crawl. The old ranking stays visible until the guard is written. The scheduler tries again at every
+identity poll, without the longer waits described below.
+
+If an early crawl fails the same way, the next one waits at least 30 minutes, then twice as long each time, and
+never longer than the normal interval. A scheduled crawl that fails this way always gets one prompt retry, and a
+successful crawl resets the wait. Other failures keep the normal interval. Setting
+`TAO_CRAWL_IDENTITY_CHECK_SECONDS=0` disables these early crawls.
 
 When every subnet has a final outcome, a run with both successes and explicit subnet failures publishes the
 full ranking and exits with code `3`. A persistently failing subnet can therefore stay at zero while healthy
@@ -425,7 +443,7 @@ python -m compileall -q tao_git_crawl
 python -m build
 ```
 
-The Docker API end-to-end test is opt-in because it builds and starts a real container service:
+The Docker API end-to-end test builds and starts a real container service. CI runs it; locally it is opt-in:
 
 ```bash
 TAO_GIT_CRAWL_DOCKER_E2E=1 python -m pytest tests/test_docker_e2e.py -q
