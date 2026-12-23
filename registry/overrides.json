@@ -541,6 +541,16 @@
       ],
       "note": "ByteLeap SN128 validator component of the same miner/validator/worker architecture documented by the on-chain miner repository."
     },
+    "131": {
+      "replace": false,
+      "targets": [
+        {
+          "kind": "repository",
+          "url": "https://github.com/Unidroid-AI/unidroid-cli"
+        }
+      ],
+      "note": "Unidroid SN131 CLI for miner submissions and validator workflows, linked from the on-chain subnet repository."
+    },
     "140": {
       "replace": true,
       "targets": [
