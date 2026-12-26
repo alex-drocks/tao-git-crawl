@@ -303,6 +303,32 @@ def test_built_in_sn34_follows_identity_without_legacy_gasbench(code_link):
     assert document.unresolved == []
 
 
+@pytest.mark.parametrize(("registration", "chain_repo", "uses_override"), [
+    (3550319, "score-technologies/turbovision", True),
+    (3550319, "webuildautonomy/turbovision", False),
+    (3550319, "webuildautonomy/new-project", False),
+    (9806783, "score-technologies/turbovision", False),
+    (9806783, "different-team/new-subnet", False),
+    (None, "score-technologies/turbovision", False),
+])
+def test_built_in_sn44_corrects_only_the_stale_link_for_the_reviewed_registration(
+    registration, chain_repo, uses_override,
+):
+    chain_url = f"https://github.com/{chain_repo}"
+    document = resolve_subnets(
+        [SubnetIdentityRecord(netuid=44, registered_at=registration, github_repo=chain_url)],
+        target_label="bittensor-subnets",
+        config=resolver_config_from_registry(load_built_in_registry()),
+    )
+
+    assert [(target.kind, target.url, target.source_field) for target in document.targets] == [
+        ("repository", "https://github.com/webuildautonomy/turbovision", "manual_override")
+        if uses_override else ("repository", chain_url, "github_repo")
+    ]
+    assert [target.url for target in document.fallback_targets] == ([chain_url] if uses_override else [])
+    assert document.unresolved == []
+
+
 @pytest.mark.parametrize("code_link", [
     "https://github.com/nepher-ai/nepher-subnet",
     "https://github.com/nepher-ai/eval-nav",

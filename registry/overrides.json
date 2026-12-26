@@ -175,6 +175,16 @@
       ],
       "note": "taostat GM subnet - curated gm-* and saygm-* repo set"
     },
+    "44": {
+      "replace": true,
+      "targets": [
+        {
+          "kind": "repository",
+          "url": "https://github.com/webuildautonomy/turbovision"
+        }
+      ],
+      "note": "Autonomy SN44 registration 3550319: replace the stale score-technologies/turbovision URL with its canonical location (same GitHub repository ID 1050988187). Remove this entry when the registered link is updated."
+    },
     "45": {
       "replace": false,
       "targets": [

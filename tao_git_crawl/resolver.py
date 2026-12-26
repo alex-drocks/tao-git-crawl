@@ -247,6 +247,17 @@ def _apply_manual_override(
         for target in override.targets
     ]
     if override.replace:
+        # This exact transfer correction expires with the old chain link or registration.
+        if (
+            record.netuid == 44
+            and [target.url.lower() for target in override_targets] == ["https://github.com/webuildautonomy/turbovision"]
+            and (
+                record.registered_at != 3550319
+                or record.github_repo.strip().rstrip("/").lower()
+                != "https://github.com/score-technologies/turbovision"
+            )
+        ):
+            return targets, []
         fallback_targets = targets if targets and override_targets else []
         return override_targets, fallback_targets
     return [*targets, *override_targets], []

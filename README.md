@@ -611,6 +611,7 @@ tao-git-crawl crawl \
 Override definitions do not support `registered_at`. They are intentionally simple, manually maintained target mappings
 keyed by netuid. The separate identity-epoch system still uses live `NetworkRegisteredAt` values to quarantine crawl
 history when a subnet is recycled, but it does not automatically rewrite or disable registry entries.
+The SN44 TurboVision transfer correction only applies while registration 3550319 still points to the old GitHub URL.
 
 Override order is built-in registry, optional `--registry-url`, optional `--registry`, then `--config`. Later sources win.
 
