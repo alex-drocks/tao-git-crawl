@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
+from .attribution import TURBOVISION_TRANSFER
 from .models import IDENTITY_FIELDS, SubnetIdentityRecord
 
 DEFAULT_NETWORK_ENDPOINTS = {
@@ -79,7 +82,8 @@ class SubstrateSubnetIdentityProvider:
                     "NetworkRegisteredAt returned no lifecycle block for active subnet "
                     f"{regular_netuid}; refusing an unbound identity snapshot"
                 )
-            yield decode_substrate_identity(
+            yield _decode_registered_identity(
+                substrate,
                 regular_netuid,
                 raw_identity,
                 registered_at=registered_at,
@@ -116,7 +120,8 @@ class SubstrateSubnetIdentityProvider:
                 f"{missing}; refusing an unbound identity snapshot"
             )
         for netuid in active_netuids:
-            yield decode_substrate_identity(
+            yield _decode_registered_identity(
+                substrate,
                 netuid,
                 identities.get(netuid),
                 registered_at=registrations.get(netuid),
@@ -139,9 +144,11 @@ def _unique_fields(items: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def records_from_json_payload(payload: object) -> list[SubnetIdentityRecord]:
+    genesis = None
     if isinstance(payload, list):
         rows = payload
     elif isinstance(payload, dict):
+        genesis = payload.get("genesis")
         if "subnets" in payload and "records" in payload:
             raise ValueError("Expected a single subnet array")
         if isinstance(payload.get("subnets"), list):
@@ -169,7 +176,10 @@ def records_from_json_payload(payload: object) -> list[SubnetIdentityRecord]:
         if netuid in seen:
             raise ValueError(f"Duplicate subnet netuid {netuid}")
         seen.add(netuid)
-        records.append(SubnetIdentityRecord.from_mapping(netuid, _identity_mapping_from_row(row)))
+        record = SubnetIdentityRecord.from_mapping(netuid, _identity_mapping_from_row(row))
+        if genesis is not None and TURBOVISION_TRANSFER.matches_registration(record):
+            record = replace(record, chain_genesis=_normalize_genesis(genesis))
+        records.append(record)
     return records
 
 
@@ -217,6 +227,21 @@ def decode_substrate_identity(
         registered_at=_positive_int(registered_at),
         **decoded,
     )
+
+
+def _decode_registered_identity(
+    substrate: object, netuid: int, raw_value: object, *, registered_at: int | None,
+) -> SubnetIdentityRecord:
+    record = decode_substrate_identity(netuid, raw_value, registered_at=registered_at)
+    if TURBOVISION_TRANSFER.matches_registration(record):
+        record = replace(record, chain_genesis=_normalize_genesis(substrate.get_block_hash(0)))
+    return record
+
+
+def _normalize_genesis(value: object) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"0x[0-9a-fA-F]{64}", value) is None:
+        raise RuntimeError("Cannot establish the chain genesis for the reviewed SN44 transfer")
+    return value.lower()
 
 
 def _identity_mapping_from_row(row: dict[str, object]) -> dict[str, object]:

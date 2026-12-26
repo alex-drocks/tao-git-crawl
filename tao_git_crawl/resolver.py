@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .atomic_io import write_json_atomic
-from .github_links import extract_github_targets, manual_github_target_from_url
+from .attribution import TURBOVISION_TRANSFER
+from .github_links import _parse_repository_candidate, extract_github_targets, manual_github_target_from_url
 from .identity_epochs import identity_epoch
 from .models import (
     GITHUB_DISCOVERY_FIELDS,
@@ -235,6 +236,15 @@ def _apply_manual_override(
     targets: list[GitHubTarget],
     config: ResolverConfig,
 ) -> tuple[list[GitHubTarget], list[GitHubTarget]]:
+    approval = TURBOVISION_TRANSFER
+    approved_target = None
+    if approval.applies_to(record):
+        approved_target = replace(
+            manual_github_target_from_url(record, kind="repository", url=approval.canonical_url),
+            expected_repository_id=approval.repository_id,
+        )
+        # The entire registered GitHub field is the stale URL. Replace it without a fallback.
+        targets = [approved_target]
     override = config.subnet_overrides.get(record.netuid)
     if override is None:
         return targets, []
@@ -246,10 +256,32 @@ def _apply_manual_override(
         )
         for target in override.targets
     ]
+    if record.netuid == approval.netuid and override_targets:
+        override_targets = _apply_transfer_to_overrides(override_targets, approved_target)
+        if not override_targets:
+            return targets, []
     if override.replace:
         fallback_targets = targets if targets and override_targets else []
+        if approved_target is not None and approved_target in override_targets:
+            fallback_targets = []
         return override_targets, fallback_targets
     return [*targets, *override_targets], []
+
+
+def _apply_transfer_to_overrides(
+    targets: list[GitHubTarget], approved_target: GitHubTarget | None,
+) -> list[GitHubTarget]:
+    approval = TURBOVISION_TRANSFER
+    resolved = []
+    for target in targets:
+        # Inspect the original URL so registry entries inferred as owners cannot hide a stale repository override.
+        repo = _parse_repository_candidate(target.raw_value)
+        repo_url = repo.html_url.lower() if repo is not None else None
+        if approved_target is not None and repo_url in (approval.old_url, approval.canonical_url):
+            resolved.append(approved_target)
+        elif repo_url != approval.canonical_url:
+            resolved.append(target)
+    return resolved
 
 
 def _dedupe_targets(targets: list[GitHubTarget]) -> list[GitHubTarget]:

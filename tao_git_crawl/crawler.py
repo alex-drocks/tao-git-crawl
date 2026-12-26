@@ -8,12 +8,19 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from git_crawl.github import (
+    GITHUB_API_URL,
     GitHubAPIError,
+    RepoInfo,
+    _headers,
+    _repo_from_api,
+    _request_json,
     list_owner_repositories,
     list_repositories_from_urls,
+    parse_github_repo_url,
     partition_repositories,
 )
 from git_crawl.metrics import CommitChangesFiltrationLevel
@@ -25,10 +32,12 @@ from git_crawl.pipeline import (
     write_crawl_outputs,
 )
 from git_crawl.redaction import redact_text
+from git_crawl.retry import RetryPolicy
 
 from . import scoring
 from .atomic_io import write_json_atomic
 from .attribution import (
+    TURBOVISION_TRANSFER,
     canonical_owner_rejection,
     canonical_repository_rejection,
     target_attribution_rejection,
@@ -234,6 +243,10 @@ def crawl_resolved_subnets(
                 subnet_document.identity_epoch_for_netuid(netuid),
             )
             try:
+                transfer_active = any(
+                    target.expected_repository_id == TURBOVISION_TRANSFER.repository_id
+                    for target in (*subnet_document.targets, *subnet_document.fallback_targets)
+                )
                 resolution = _resolve_repositories_for_subnet(
                     subnet_document.targets,
                     token=token,
@@ -241,6 +254,7 @@ def crawl_resolved_subnets(
                     include_archived=include_archived,
                     include_forks=include_forks,
                     max_repos=max_repos,
+                    transfer_active=transfer_active,
                 )
                 if _should_retry_with_fallback(resolution, subnet_document.fallback_targets):
                     fallback_resolution = _resolve_repositories_for_subnet(
@@ -250,6 +264,7 @@ def crawl_resolved_subnets(
                         include_archived=include_archived,
                         include_forks=include_forks,
                         max_repos=max_repos,
+                        transfer_active=transfer_active,
                     )
                     if fallback_resolution.repositories:
                         fallback_used.append(
@@ -481,6 +496,20 @@ def _retry_write(write: Callable[[], object]) -> None:
         write()
 
 
+def _fetch_pinned_repository(target: GitHubTarget, token: str | None) -> tuple[RepoInfo, object]:
+    # git-crawl's RepoInfo drops the numeric ID. Keep it from the same response used to build the crawl candidate.
+    ref = parse_github_repo_url(target.url)
+    request = Request(f"{GITHUB_API_URL}/repos/{ref.full_name}", headers=_headers(token))
+    payload = _request_json(
+        request,
+        urlopen=urlopen,
+        retry_policy=RetryPolicy(max_attempts=5, initial_delay=2.0),
+    )
+    if not isinstance(payload, dict):
+        raise GitHubAPIError(f"Unexpected GitHub repository response for {ref.full_name}", url=request.full_url)
+    return _repo_from_api(payload), payload.get("id")
+
+
 def _resolve_repositories_for_subnet(
     targets: list[GitHubTarget] | tuple[GitHubTarget, ...],
     *,
@@ -489,6 +518,7 @@ def _resolve_repositories_for_subnet(
     include_archived: bool,
     include_forks: bool,
     max_repos: int | None,
+    transfer_active: bool,
 ) -> RepositoryResolution:
     repositories: list[Any] = []
     skipped_inaccessible: list[str] = []
@@ -513,10 +543,14 @@ def _resolve_repositories_for_subnet(
             rejected_targets += 1
             continue
         try:
-            candidates = list_repositories_from_urls([target.url], token=token, max_repos=1)
+            if target.expected_repository_id is not None:
+                candidates = [_fetch_pinned_repository(target, token)]
+            else:
+                repositories_from_url = list_repositories_from_urls([target.url], token=token, max_repos=1)
+                candidates = [(repo, None) for repo in repositories_from_url]
             accepted_candidates = []
-            for candidate in candidates:
-                rejection = canonical_repository_rejection(target, getattr(candidate, "full_name", None))
+            for candidate, repository_id in candidates:
+                rejection = canonical_repository_rejection(target, getattr(candidate, "full_name", None), repository_id)
                 if rejection is not None:
                     attribution_rejections.append(rejection)
                     continue
@@ -557,7 +591,12 @@ def _resolve_repositories_for_subnet(
             owner_repos = list_owner_repositories(target.owner, owner_type="auto", token=token)
             accepted_owner_repos = []
             for candidate in owner_repos:
-                rejection = canonical_owner_rejection(target, getattr(candidate, "full_name", None))
+                full_name = getattr(candidate, "full_name", None)
+                rejection = canonical_owner_rejection(target, full_name)
+                if rejection is None and transfer_active and TURBOVISION_TRANSFER.matches_url(
+                    f"https://github.com/{str(full_name).strip()}"
+                ):
+                    rejection = f"GitHub repository {full_name} requires the explicit SN44 repository ID check"
                 if rejection is not None:
                     attribution_rejections.append(rejection)
                     continue
