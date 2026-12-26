@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 
 from tao_git_crawl.activity_filter import is_credited_change
+from tao_git_crawl.attribution import TURBOVISION_TRANSFER
 from tao_git_crawl.models import CreditExclusion, SubnetIdentityRecord
-from tao_git_crawl.overrides import TargetOverride
+from tao_git_crawl.overrides import ResolverConfig, SubnetOverride, TargetOverride
 from tao_git_crawl.registry import (
     DEFAULT_REGISTRY_REPO_PATH,
     DEFAULT_REGISTRY_SCHEMA_VERSION,
@@ -303,30 +304,128 @@ def test_built_in_sn34_follows_identity_without_legacy_gasbench(code_link):
     assert document.unresolved == []
 
 
-@pytest.mark.parametrize(("registration", "chain_repo", "uses_override"), [
-    (3550319, "score-technologies/turbovision", True),
-    (3550319, "webuildautonomy/turbovision", False),
-    (3550319, "webuildautonomy/new-project", False),
-    (9806783, "score-technologies/turbovision", False),
-    (9806783, "different-team/new-subnet", False),
-    (None, "score-technologies/turbovision", False),
+@pytest.mark.parametrize(("netuid", "registration", "chain_url", "expected"), [
+    (44, 3550319, "https://github.com/score-technologies/turbovision", "approved"),
+    (44, 3550319, " HTTPS://GITHUB.COM/Score-Technologies/TurboVision/ ", "approved"),
+    (44, 3550319, "https://github.com/webuildautonomy/turbovision", "webuildautonomy/turbovision"),
+    (44, 3550319, "https://github.com/webuildautonomy/new-project", "webuildautonomy/new-project"),
+    (44, 3550319, "https://github.com/score-technologies/turbovision?tab=readme", "score-technologies/turbovision"),
+    (44, 3550319, "https://github.com/score-technologies/turbovision/tree/main", "score-technologies/turbovision"),
+    (44, 9806783, "https://github.com/score-technologies/turbovision", "score-technologies/turbovision"),
+    (44, 9806783, "https://github.com/different-team/new-subnet", "different-team/new-subnet"),
+    (44, None, "https://github.com/score-technologies/turbovision", "score-technologies/turbovision"),
+    (80, 3550319, "https://github.com/score-technologies/turbovision", "score-technologies/turbovision"),
 ])
-def test_built_in_sn44_corrects_only_the_stale_link_for_the_reviewed_registration(
-    registration, chain_repo, uses_override,
-):
-    chain_url = f"https://github.com/{chain_repo}"
+def test_sn44_transfer_requires_the_exact_registered_identity(netuid, registration, chain_url, expected):
     document = resolve_subnets(
-        [SubnetIdentityRecord(netuid=44, registered_at=registration, github_repo=chain_url)],
+        [SubnetIdentityRecord(netuid=netuid, registered_at=registration, github_repo=chain_url,
+                              chain_genesis=TURBOVISION_TRANSFER.chain_genesis)],
         target_label="bittensor-subnets",
         config=resolver_config_from_registry(load_built_in_registry()),
     )
 
-    assert [(target.kind, target.url, target.source_field) for target in document.targets] == [
-        ("repository", "https://github.com/webuildautonomy/turbovision", "manual_override")
-        if uses_override else ("repository", chain_url, "github_repo")
-    ]
-    assert [target.url for target in document.fallback_targets] == ([chain_url] if uses_override else [])
+    target, = document.targets
+    if expected == "approved":
+        assert target.repo_full_name == "webuildautonomy/turbovision"
+        assert target.source_field == "manual_override"
+        assert target.expected_repository_id == 1050988187
+    else:
+        assert target.repo_full_name == expected
+        assert target.source_field == "github_repo"
+        assert target.expected_repository_id is None
+    assert "expected_repository_id" not in document.to_dict()["targets"][0]
+    assert document.fallback_targets == []
     assert document.unresolved == []
+
+
+@pytest.mark.parametrize("snapshot_fields", [{}, {"note": "Repository ID 1", "repository_id": 1}])
+@pytest.mark.parametrize("override_options", [{}, {"replace": False}])
+@pytest.mark.parametrize(("registration", "chain_slug", "expected_slug", "expected_id"), [
+    (3550319, "score-technologies/turbovision", "webuildautonomy/turbovision", 1050988187),
+    (None, "score-technologies/turbovision", "score-technologies/turbovision", None),
+    (3550319, "webuildautonomy/current-project", "webuildautonomy/current-project", None),
+])
+def test_sn44_legacy_registry_snapshot_cannot_change_scope_or_pin(
+    snapshot_fields, override_options, registration, chain_slug, expected_slug, expected_id,
+):
+    registry = parse_registry_json(json.dumps({
+        "schema_version": DEFAULT_REGISTRY_SCHEMA_VERSION,
+        "overrides": {"44": {"targets": [
+            {"kind": "repository", "url": "https://github.com/WebuildAutonomy/TurboVision/"},
+            {"url": "https://github.com/webuildautonomy/turbovision"},
+            {"url": "https://github.com/WebuildAutonomy/TurboVision.git/"},
+            {"url": "https://github.com/webuildautonomy/turbovision/tree/main"},
+        ], **snapshot_fields, **override_options}},
+    }))
+    document = resolve_subnets(
+        [SubnetIdentityRecord(netuid=44, registered_at=registration,
+                              github_repo=f"https://github.com/{chain_slug}",
+                              chain_genesis=TURBOVISION_TRANSFER.chain_genesis)],
+        target_label="bittensor-subnets",
+        config=resolver_config_from_registry(registry),
+    )
+
+    target, = document.targets
+    assert target.repo_full_name == expected_slug
+    assert target.expected_repository_id == expected_id
+    assert document.fallback_targets == []
+
+
+def test_sn44_missing_chain_link_uses_ordinary_discovery():
+    document = resolve_subnets(
+        [SubnetIdentityRecord(netuid=44, registered_at=3550319, description="https://github.com/other/project",
+                              chain_genesis=TURBOVISION_TRANSFER.chain_genesis)],
+        target_label="test",
+    )
+    target, = document.targets
+    assert target.repo_full_name == "other/project"
+    assert target.expected_repository_id is None
+    assert document.fallback_targets == []
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_sn44_nonmatching_override_keeps_ordinary_precedence(replace):
+    record = SubnetIdentityRecord(netuid=44, registered_at=3550319,
+                                  github_repo="https://github.com/score-technologies/turbovision",
+                                  chain_genesis=TURBOVISION_TRANSFER.chain_genesis)
+    override = SubnetOverride(replace=replace, targets=(
+        TargetOverride(kind="repository", url="https://github.com/other/project"),
+    ))
+    document = resolve_subnets([record], target_label="test", config=ResolverConfig(subnet_overrides={44: override}))
+
+    assert [(target.repo_full_name, target.expected_repository_id) for target in document.targets] == (
+        [("other/project", None)] if replace else [("other/project", None), ("webuildautonomy/turbovision", 1050988187)]
+    )
+    assert [(target.repo_full_name, target.expected_repository_id) for target in document.fallback_targets] == (
+        [("webuildautonomy/turbovision", 1050988187)] if replace else []
+    )
+
+
+def test_sn44_mixed_override_preserves_other_targets_and_pins_both_transfer_urls():
+    record = SubnetIdentityRecord(netuid=44, registered_at=3550319,
+                                  github_repo="https://github.com/score-technologies/turbovision",
+                                  chain_genesis=TURBOVISION_TRANSFER.chain_genesis)
+    override = SubnetOverride(targets=tuple(
+        TargetOverride(kind="repository", url=f"https://github.com/{slug}")
+        for slug in ("score-technologies/turbovision", "webuildautonomy/turbovision", "other/project")
+    ))
+    document = resolve_subnets([record], target_label="test", config=ResolverConfig(subnet_overrides={44: override}))
+
+    assert [(target.repo_full_name, target.expected_repository_id) for target in document.targets] == [
+        ("other/project", None), ("webuildautonomy/turbovision", 1050988187),
+    ]
+    assert document.fallback_targets == []
+
+
+@pytest.mark.parametrize("genesis", [None, "0x" + "a" * 64])
+def test_sn44_unverified_chain_does_not_activate_transfer(genesis):
+    record = SubnetIdentityRecord(netuid=44, registered_at=3550319,
+                                  github_repo="https://github.com/score-technologies/turbovision",
+                                  chain_genesis=genesis)
+    document = resolve_subnets([record], target_label="test")
+    target, = document.targets
+    assert target.repo_full_name == "score-technologies/turbovision"
+    assert target.expected_repository_id is None
 
 
 @pytest.mark.parametrize("code_link", [

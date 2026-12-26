@@ -1,9 +1,13 @@
 import json
+from io import BytesIO
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
+import pytest
 from git_crawl.github import GitHubAPIError, partition_repositories
 from git_crawl.metrics import CommitChangesFiltrationLevel
 
+from tao_git_crawl.attribution import TURBOVISION_TRANSFER
 from tao_git_crawl.crawler import crawl_resolved_subnets
 from tao_git_crawl.identity_epochs import epoch_scoped_target
 from tao_git_crawl.models import SubnetIdentityRecord
@@ -343,15 +347,23 @@ def test_crawl_rejects_shared_upstream_repository_before_github_lookup(monkeypat
     assert score["score"] == 0.0
 
 
-def test_crawl_rejects_repository_redirect_to_different_canonical_repo(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("netuid", "registered_slug", "candidate_slug"), [
+    (80, "legacy-owner/project", "new-owner/project"),
+    (80, "score-technologies/turbovision", "webuildautonomy/turbovision"),
+])
+def test_crawl_rejects_repository_redirect_to_different_canonical_repo(
+    monkeypatch, tmp_path, netuid, registered_slug, candidate_slug,
+):
     document = resolve_subnets(
-        [SubnetIdentityRecord(netuid=80, github_repo="https://github.com/legacy-owner/project")],
+        [SubnetIdentityRecord(netuid=netuid, registered_at=3550319, github_repo=f"https://github.com/{registered_slug}")],
         target_label="bittensor-subnets",
     )
 
+    candidate = _repo(candidate_slug)
+    candidate.id = 1050988187
     monkeypatch.setattr(
         "tao_git_crawl.crawler.list_repositories_from_urls",
-        lambda urls, **kwargs: [_repo("new-owner/project")],
+        lambda urls, **kwargs: [candidate],
     )
 
     def fail_crawl(*args, **kwargs):
@@ -365,10 +377,113 @@ def test_crawl_rejects_repository_redirect_to_different_canonical_repo(monkeypat
     assert report.failed == []
     assert report.skipped_inaccessible == []
     assert len(report.skipped_attribution) == 1
-    assert "legacy-owner/project resolved to new-owner/project" in report.skipped_attribution[0].reason
-    score = json.loads((tmp_path / "out" / "subnets" / "80" / "score.json").read_text(encoding="utf-8"))
+    assert f"{registered_slug} resolved to {candidate_slug}" in report.skipped_attribution[0].reason
+    score = json.loads((tmp_path / "out" / "subnets" / str(netuid) / "score.json").read_text(encoding="utf-8"))
     assert score["status"] == "attribution_rejected"
     assert score["score"] == 0.0
+
+
+@pytest.mark.parametrize(("full_name", "id_fields", "expected_rejection"), [
+    ("WeBuildAutonomy/TurboVision", {"id": 1050988187}, None),
+    ("webuildautonomy/turbovision", {}, "did not return approved repository ID 1050988187"),
+    ("webuildautonomy/turbovision", {"id": 7}, "did not return approved repository ID 1050988187"),
+    ("webuildautonomy/turbovision", {"id": "1050988187"}, "did not return approved repository ID 1050988187"),
+    ("third-owner/turbovision", {"id": 1050988187}, "resolved to third-owner/turbovision"),
+    (None, {}, None),  # Canonical 404 with the old slug recreated below.
+])
+def test_sn44_crawl_validates_candidate_metadata_and_never_fetches_the_old_slug(
+    monkeypatch, tmp_path, full_name, id_fields, expected_rejection,
+):
+    document = resolve_subnets(
+        [SubnetIdentityRecord(netuid=44, registered_at=3550319,
+                              github_repo="https://github.com/score-technologies/turbovision",
+                              chain_genesis=TURBOVISION_TRANSFER.chain_genesis)],
+        target_label="bittensor-subnets",
+    )
+    requests = []
+    crawled = []
+
+    def fake_urlopen(request, *, timeout):
+        requests.append(request.full_url)
+        if full_name is None:
+            raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+        return BytesIO(json.dumps({**vars(_repo(full_name)), **id_fields}).encode())
+
+    def recreated_old_repo(urls, **kwargs):
+        requests.extend(urls)
+        return [_repo("score-technologies/turbovision")]
+
+    def record_crawl(target_label, repositories, **kwargs):
+        crawled.extend(repo.full_name for repo in repositories)
+        return SimpleNamespace(run=SimpleNamespace(status="success", run_id="test"), repositories=repositories)
+
+    def write_summary(result, output_dir, **kwargs):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / "summary.json"
+        path.write_text("{}\n", encoding="utf-8")
+        return [path]
+
+    monkeypatch.setattr("tao_git_crawl.crawler.urlopen", fake_urlopen)
+    monkeypatch.setattr("tao_git_crawl.crawler.list_repositories_from_urls", recreated_old_repo)
+    monkeypatch.setattr("tao_git_crawl.crawler.crawl_repositories", record_crawl)
+    monkeypatch.setattr("tao_git_crawl.crawler.write_crawl_outputs", write_summary)
+
+    report = crawl_resolved_subnets(document, output_dir=tmp_path / "out", cache_dir=tmp_path / "cache")
+
+    assert requests == ["https://api.github.com/repos/webuildautonomy/turbovision"]
+    assert report.failed == []
+    assert report.fallback_used == []
+    if expected_rejection:
+        assert not crawled
+        assert not report.succeeded
+        assert expected_rejection in report.skipped_attribution[0].reason
+    elif full_name is None:
+        assert not crawled
+        assert not report.succeeded
+        assert report.skipped_inaccessible[0].netuid == 44
+    else:
+        assert crawled == [full_name]
+        assert report.succeeded_netuids == [44]
+
+
+def test_sn44_owner_discovery_cannot_credit_either_slug_without_the_pin(monkeypatch, tmp_path):
+    record = SubnetIdentityRecord(netuid=44, registered_at=3550319,
+                                  github_repo="https://github.com/score-technologies/turbovision",
+                                  chain_genesis=TURBOVISION_TRANSFER.chain_genesis)
+    overrides = {44: SubnetOverride(replace=False, targets=(
+        TargetOverride(kind="owner", url="https://github.com/score-technologies"),
+        TargetOverride(kind="owner", url="https://github.com/webuildautonomy"),
+    ))}
+    document = resolve_subnets([record], target_label="test", config=ResolverConfig(subnet_overrides=overrides))
+    crawled = []
+
+    def fake_urlopen(request, *, timeout):
+        return BytesIO(json.dumps({**vars(_repo("webuildautonomy/turbovision")), "id": 7}).encode())
+
+    def list_owner(owner, **kwargs):
+        return [_repo(f"{owner}/turbovision"), _repo(f"{owner}/other-project")]
+
+    def record_crawl(target_label, repositories, **kwargs):
+        crawled.extend(repo.full_name for repo in repositories)
+        return SimpleNamespace(run=SimpleNamespace(status="success", run_id="test"), repositories=repositories)
+
+    def write_summary(result, output_dir, **kwargs):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / "summary.json"
+        path.write_text("{}\n", encoding="utf-8")
+        return [path]
+
+    monkeypatch.setattr("tao_git_crawl.crawler.urlopen", fake_urlopen)
+    monkeypatch.setattr("tao_git_crawl.crawler.list_owner_repositories", list_owner)
+    monkeypatch.setattr("tao_git_crawl.crawler.crawl_repositories", record_crawl)
+    monkeypatch.setattr("tao_git_crawl.crawler.write_crawl_outputs", write_summary)
+
+    report = crawl_resolved_subnets(document, output_dir=tmp_path / "out", cache_dir=tmp_path / "cache")
+
+    assert report.succeeded_netuids == [44]
+    assert crawled == ["score-technologies/other-project", "webuildautonomy/other-project"]
+    assert len(report.skipped_attribution) == 3
+    assert report.fallback_used == []
 
 
 def test_replace_override_primary_success_does_not_attempt_fallback(monkeypatch, tmp_path):

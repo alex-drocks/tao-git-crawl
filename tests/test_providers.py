@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from tao_git_crawl import providers
+from tao_git_crawl.attribution import TURBOVISION_TRANSFER
 from tao_git_crawl.providers import (
     JsonSubnetIdentityProvider,
     SubstrateSubnetIdentityProvider,
@@ -44,6 +45,20 @@ def test_json_provider_accepts_nested_subnet_identity_records(tmp_path):
         (3, None, "", ""),
     ]
     assert records[1].description == "https://github.com/opentensor/subtensor"
+
+
+def test_json_provider_reads_snapshot_genesis_for_the_reviewed_registration(tmp_path):
+    approval = TURBOVISION_TRANSFER
+    path = tmp_path / "subnets.json"
+    path.write_text(json.dumps({"genesis": approval.chain_genesis, "subnets": [
+        {"netuid": approval.netuid, "registered_at": approval.registered_at, "github_repo": approval.old_url},
+        {"netuid": 45, "registered_at": approval.registered_at, "github_repo": approval.old_url},
+    ]}), encoding="utf-8")
+
+    reviewed, unrelated = list(JsonSubnetIdentityProvider(path).fetch())
+    assert approval.applies_to(reviewed)
+    assert unrelated.chain_genesis is None
+    assert "chain_genesis" not in reviewed.to_dict()
 
 
 def test_json_provider_skips_root_network_netuid_zero(tmp_path):
@@ -116,6 +131,33 @@ def test_substrate_provider_queries_canonical_subnet_identity_storage_for_reques
         ("SubtensorModule", "SubnetIdentitiesV3", [2]),
         ("SubtensorModule", "NetworkRegisteredAt", [2]),
     ]
+
+
+@pytest.mark.parametrize("genesis", [TURBOVISION_TRANSFER.chain_genesis, "0x" + "a" * 64, None, "malformed"])
+def test_substrate_provider_checks_genesis_only_for_the_reviewed_registration(genesis):
+    approval = TURBOVISION_TRANSFER
+    queries = []
+
+    class FakeSubstrate:
+        def query(self, module, storage_function, params):
+            if storage_function == "NetworkRegisteredAt":
+                return ScaleValue(approval.registered_at)
+            return ScaleValue({"github_repo": approval.old_url})
+
+        def get_block_hash(self, number):
+            queries.append(number)
+            return genesis
+
+    provider = SubstrateSubnetIdentityProvider(substrate=FakeSubstrate())
+    if genesis in (None, "malformed"):
+        with pytest.raises(RuntimeError, match="Cannot establish the chain genesis"):
+            list(provider.fetch(netuids=[44]))
+    else:
+        unrelated, reviewed = list(provider.fetch(netuids=[45, 44]))
+        assert unrelated.chain_genesis is None
+        assert reviewed.chain_genesis == genesis
+        assert approval.applies_to(reviewed) == (genesis == approval.chain_genesis)
+    assert queries == [0]
 
 
 def test_substrate_provider_skips_requested_root_network_netuid_zero():

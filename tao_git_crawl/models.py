@@ -30,6 +30,7 @@ class SubnetIdentityRecord:
     subnet_contact: str = ""
     discord: str = ""
     logo_url: str = ""
+    chain_genesis: str | None = None
 
     @classmethod
     def from_mapping(cls, netuid: int, mapping: dict[str, object] | None) -> SubnetIdentityRecord:
@@ -48,7 +49,9 @@ class SubnetIdentityRecord:
         return {field: getattr(self, field) for field in GITHUB_DISCOVERY_FIELDS}
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        payload = asdict(self)
+        del payload["chain_genesis"]
+        return payload
 
 
 @dataclass(frozen=True)
@@ -62,9 +65,12 @@ class GitHubTarget:
     source_field: str
     raw_value: str
     subnet_name: str = ""
+    expected_repository_id: int | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        payload = asdict(self)
+        del payload["expected_repository_id"]  # In-memory attribution policy, outside the manifest schema.
+        return payload
 
 
 @dataclass(frozen=True)

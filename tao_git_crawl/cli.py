@@ -278,7 +278,9 @@ def _run(args: argparse.Namespace) -> int:
                 latest = read_identities(IDENTITY_CHECK_RETRY_DELAYS)
             except Exception as exc:
                 raise RuntimeError("could not verify identities before publication") from exc
-            if {identity_epoch(r) for r in latest} != {identity_epoch(r) for r in records}:
+            if {(identity_epoch(r), r.chain_genesis) for r in latest} != {
+                (identity_epoch(r), r.chain_genesis) for r in records
+            }:
                 write_json_atomic(args.output_dir / IDENTITY_RECONCILIATION_FILENAME, {
                     "status": "failed", "reason": "identity changed during crawl", "identity_changed": True,
                 })

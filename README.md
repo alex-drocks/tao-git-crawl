@@ -611,7 +611,11 @@ tao-git-crawl crawl \
 Override definitions do not support `registered_at`. They are intentionally simple, manually maintained target mappings
 keyed by netuid. The separate identity-epoch system still uses live `NetworkRegisteredAt` values to quarantine crawl
 history when a subnet is recycled, but it does not automatically rewrite or disable registry entries.
-The SN44 TurboVision transfer correction only applies while registration 3550319 still points to the old GitHub URL.
+The reviewed SN44 TurboVision transfer is recorded in `tao_git_crawl/attribution.py`. It applies on Finney while
+registration 3550319 still points to `score-technologies/turbovision`. The crawler requires `webuildautonomy/turbovision`
+and numeric GitHub repository ID `1050988187` in the same metadata response before crediting it. The old URL is never
+retried as a fallback for this transfer. To replay the transfer offline, use a trusted JSON snapshot with Finney's
+genesis hash in the top-level `genesis` field alongside the `records` or `subnets` array.
 
 Override order is built-in registry, optional `--registry-url`, optional `--registry`, then `--config`. Later sources win.
 
